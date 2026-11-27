@@ -96,7 +96,7 @@ impl Settings {
             let mut parts = w.repo.split('/');
             let ok = matches!(
                 (parts.next(), parts.next(), parts.next()),
-                (Some(o), Some(n), None) if !o.is_empty() && !n.is_empty()
+                (Some(o), Some(n), None) if !o.trim().is_empty() && !n.trim().is_empty()
             );
             if !ok {
                 return Err(SettingsError::BadRepo(w.repo.clone()));
@@ -154,6 +154,20 @@ mod tests {
             Settings::from_toml("[[watched]]\nrepo = \"noslash\"\nworkflows = []"),
             Err(SettingsError::BadRepo(_))
         ));
+    }
+    #[test]
+    fn malformed_repos_rejected() {
+        for bad in ["/x", "x/", "a/b/c", " /x", "x/ ", "", "noslash"] {
+            let toml = format!(
+                "[[watched]]
+repo = \"{bad}\"
+workflows = []"
+            );
+            assert!(
+                matches!(Settings::from_toml(&toml), Err(SettingsError::BadRepo(_))),
+                "{bad:?} should be rejected"
+            );
+        }
     }
     #[test]
     fn garbage_is_parse_error() {

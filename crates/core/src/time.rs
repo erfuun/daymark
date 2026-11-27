@@ -61,6 +61,7 @@ impl Clock for FakeClock {
 
 /// The local hour (0..=23) at which a new app day begins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
 pub struct DayStart(u8);
 
 impl DayStart {
@@ -76,6 +77,20 @@ impl DayStart {
     /// The start hour, 0..=23.
     pub fn hour(self) -> u8 {
         self.0
+    }
+}
+
+impl TryFrom<u8> for DayStart {
+    type Error = SettingsError;
+
+    fn try_from(hour: u8) -> Result<Self, Self::Error> {
+        DayStart::new(hour)
+    }
+}
+
+impl From<DayStart> for u8 {
+    fn from(d: DayStart) -> u8 {
+        d.0
     }
 }
 
@@ -177,5 +192,36 @@ mod tests {
         assert_eq!(c.now(), at("2026-11-27T11:30[Asia/Tehran]"));
         c.set(at("2026-01-01T00:00[Asia/Tehran]"));
         assert_eq!(c.now(), at("2026-01-01T00:00[Asia/Tehran]"));
+    }
+    #[test]
+    fn civil_arithmetic_not_instant_arithmetic() {
+        // 04:00 CEST is only 2h after the 02:00 -> 03:00 jump, but is still day start.
+        assert_eq!(
+            app_day(&at("2026-03-29T04:00[Europe/Berlin]"), DayStart::default()),
+            date(2026, 3, 29)
+        );
+    }
+    #[test]
+    fn day_start_instant_in_dst_gap_uses_compatible() {
+        let tz = TimeZone::get("Europe/Berlin").unwrap();
+        let t = day_start_instant(date(2026, 3, 29), DayStart::new(2).unwrap(), &tz);
+        assert_eq!(
+            t.to_zoned_datetime(tz.clone()).datetime(),
+            date(2026, 3, 29).at(3, 0, 0, 0)
+        );
+        assert_eq!(t, "2026-03-29T03:00+02:00".parse::<Timestamp>().unwrap());
+    }
+    #[test]
+    fn deserializing_out_of_range_day_start_fails() {
+        #[derive(Debug, Deserialize)]
+        struct W {
+            #[allow(dead_code)]
+            h: DayStart,
+        }
+        assert!(toml::from_str::<W>("h = 24").is_err());
+        assert_eq!(
+            toml::from_str::<W>("h = 5").unwrap().h,
+            DayStart::new(5).unwrap()
+        );
     }
 }
