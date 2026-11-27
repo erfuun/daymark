@@ -130,3 +130,28 @@ fn tasks_by_day_orders_by_day_position_id() {
         ]
     );
 }
+
+fn m1_writes_then_fails(tx: &redb::WriteTransaction) -> Result<(), StoreError> {
+    let mut t = tx.open_table(DUMMY)?;
+    t.insert("k", &b"v"[..])?;
+    Err(StoreError::Db("boom".into()))
+}
+
+#[test]
+fn failed_migration_step_keeps_previous_version() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("x.redb");
+    drop(Store::open(&p).unwrap());
+    let steps: [Migration; 2] = [MIGRATIONS[0], m1_writes_then_fails];
+    match open_with(&p, &steps) {
+        Err(StoreError::Db(m)) => assert_eq!(m, "boom"),
+        other => panic!("expected Db(boom), got {:?}", other.map(|_| ())),
+    }
+    let s = Store::open(&p).unwrap();
+    assert_eq!(s.schema_version().unwrap(), 1);
+    let rx = s.db().begin_read().unwrap();
+    assert!(
+        rx.open_table(DUMMY).is_err(),
+        "the failed step's table must not exist"
+    );
+}
