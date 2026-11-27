@@ -1,0 +1,5 @@
+/target
+/spikes/*/target
+*.redb
+!crates/store/tests/fixtures/*.redb
+/.superpowers/
