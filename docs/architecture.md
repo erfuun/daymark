@@ -1,0 +1,97 @@
+# Architecture
+
+Daymark is a Windows tray app in Rust and GPUI. Logic lives in library crates
+with no GPUI dependency, so it can be tested fast and headless. The GPUI binary
+is a thin shell.
+
+## Crates
+
+```
+daymark/
+  crates/
+    core/      domain types + pure logic (rollover, briefing). No I/O.
+               Takes a `Clock` trait for time.
+    store/     redb-backed typed store, index tables, migrations.
+    github/    `GitHubSource` trait + octocrab implementation + token
+               discovery via `gh auth token`.
+    app/       GPUI binary (`daymark.exe`): windows, views, tray/hotkey
+               thread, poller, autostart.
+  docs/        architecture, decisions, specs, testing
+```
+
+Dependency direction: `app -> {core, store, github}`, `store -> core`,
+`github -> core`. `core` depends on nothing internal. A `gitscan` crate is
+planned for v2 (see ADR 0004).
+
+## Threads and event flow
+
+- **Main thread:** GPUI owns it and its Win32 message loop.
+- **Shell thread:** a dedicated thread that creates the tray icon and the
+  global hotkey manager and pumps its own message loop. Details below.
+- **Background tasks:** GitHub polling runs off the UI thread and posts results
+  to the foreground.
+- **Close-to-tray:** closing the main window hides it; tray "Quit" exits.
+
+## Shell thread
+
+Findings from the tray/hotkey spike (`spikes/tray-hotkey/FINDINGS.md`).
+
+The tray icon (`tray-icon` 0.27), its menu and the global hotkey
+(`global-hotkey` 0.10) are all created on one `std::thread` named "shell",
+which runs a `GetMessageW` loop. Both crates need the creating thread to pump
+messages. Handlers run inside `DispatchMessageW` on that thread, so they only
+forward an event with `try_send` on an unbounded `async_channel`. A GPUI
+foreground task receives the events and acts on them. Keypress to GPUI handler
+took about 3 to 5 ms in a debug build.
+
+- `TrayIcon` is `!Send`: keep it on the shell thread. Create the
+  `GlobalHotKeyManager` on that thread too.
+- Quit: the tray "Quit" event reaches the GPUI task, which posts `WM_QUIT` to
+  the shell thread id. The loop exits, drops the tray icon (removing it),
+  sends `Exited`, and GPUI then calls `cx.quit()`.
+- The app must use `QuitMode::Explicit`: the Windows default quits when the
+  last window closes.
+
+### Close to tray
+
+GPUI has no hide-window API on Windows. Intercept the close with
+`Window::on_window_should_close`, return `false`, and hide with Win32
+`ShowWindow(hwnd, SW_HIDE)` using the HWND from `raw_window_handle`. To show,
+call `ShowWindow(hwnd, SW_SHOW)`, then `window.activate_window()` and
+`window.refresh()`. Hide and show worked 5 of 5 times. Keep the HWND helper in
+one place. `activate_window()` sends a synthetic Alt tap to get past the
+foreground lock. The fallback (close the window, run with zero windows, reopen
+from the tray) also works but costs about 265 ms per reopen in debug.
+
+### Quick capture window
+
+Pre-create it hidden at startup (about 260 ms, paid once) as a
+`WindowKind::PopUp` with no titlebar, then show it on each hotkey press.
+Pre-created, it was visible about 16 ms after the keypress at most; creating it
+on demand took about 250 to 265 ms, which misses the 150 ms budget.
+
+### Hotkey registration can fail
+
+On the spike machine, registering `Ctrl+Alt+Space` failed with
+`HotKey already registered` because another program owns it. The app must keep
+running when registration fails, show the failure (tray tooltip or Settings),
+and let the user choose another combo.
+
+### tokio and tests
+
+- A GPUI task can await a `tokio::sync::oneshot` filled by a runtime on its
+  own thread, and the UI stays responsive.
+- `#[gpui::test]` works on Windows. Awaiting a real tokio runtime inside a test
+  panics with `Parking forbidden` unless `cx.executor().allow_parking()` is
+  called. Make the runtime handle (`Rt`) swappable: tokio in production, an
+  inline or GPUI-executor implementation in tests.
+
+## Files on disk
+
+- Data: `%APPDATA%\Daymark\daymark.redb`
+- Settings: `%APPDATA%\Daymark\settings.toml`
+- Logs: `%LOCALAPPDATA%\Daymark\logs\`
+
+## Decisions
+
+See `docs/decisions/` for the ADRs.

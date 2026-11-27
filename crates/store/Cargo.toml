@@ -1,0 +1,8 @@
+[package]
+name = "daymark-store"
+description = "Daymark redb-backed typed store, index tables and migrations."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]

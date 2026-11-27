@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/store", "crates/github", "crates/app"]
+exclude = ["spikes"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Versions are centralised here; member crates opt in with `{ workspace = true }`.
+[workspace.dependencies]
+# UI. gpui-pre, gpui-pre-platform and gpui-component are pinned together (ADR 0003).
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui-pre-platform = "=0.3.14"
+gpui-component = "=0.11.0"
+# Storage and serialization
+redb = "5"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["alloc"] }
+jiff = { version = "0.2", features = ["serde"] }
+uuid = { version = "1", features = ["v7", "serde"] }
+# GitHub and async
+octocrab = "0.54"
+tokio = "1"
+secrecy = "0.10"
+async-trait = "0.1"
+thiserror = "2"
+# Config, shell integration, logging
+toml = "1"
+tray-icon = "0.27"
+global-hotkey = "0.10"
+auto-launch = "0.6"
+dirs = "7"
+tracing = "0.1"
+# Dev
+proptest = "1"
+tempfile = "3"
+wiremock = "0.6"
+
+# Daymark's own crates
+daymark-core = { path = "crates/core" }
+daymark-store = { path = "crates/store" }
+daymark-github = { path = "crates/github" }

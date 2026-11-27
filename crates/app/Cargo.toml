@@ -1,0 +1,12 @@
+[package]
+name = "daymark-app"
+description = "Daymark Desktop: the GPUI tray application."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "daymark"
+path = "src/main.rs"
+
+[dependencies]

@@ -1,0 +1,8 @@
+[package]
+name = "daymark-github"
+description = "Daymark GitHub data source: trait, octocrab implementation and token discovery."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
