@@ -19,9 +19,19 @@ No test calls real GitHub.
 
 ## Fixtures
 
-Later tasks fill this section: committed `.redb` fixture databases under
-`crates/store/tests/fixtures/`, one per past schema version, and recorded
-GitHub JSON served by a local mock server.
+Committed `.redb` fixture databases live under `crates/store/tests/fixtures/`,
+one per past schema version. The rule: **every schema bump adds a `vN.redb`
+fixture and a test that opens it.** Postcard is not self-describing, so a
+fixture is the only thing that catches an accidental change to a stored type.
+
+`v1.redb` is produced by the ignored test `generate_fixture_v1` (Task 7 fills
+it with one task and one briefing):
+
+```powershell
+cargo test -p daymark-store -- --ignored generate_fixture_v1
+```
+
+Recorded GitHub JSON served by a local mock server is added by later tasks.
 
 ## Manual tray and hotkey checklist
 

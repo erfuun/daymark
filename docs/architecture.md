@@ -95,3 +95,15 @@ and let the user choose another combo.
 ## Decisions
 
 See `docs/decisions/` for the ADRs.
+
+## Store
+
+`daymark-store` keeps everything in one redb file with postcard-encoded values.
+The schema version lives in the `meta` table (`schema_version`). On open, a
+file with an older version is copied to `daymark.redb.bak-v<old>` beside it,
+then numbered migrations run, each in its own transaction that also records the
+new version. A newer-than-supported file is refused untouched
+(`StoreError::NewerSchema`). A second open of a live file returns
+`StoreError::Locked`. The `tasks_by_day` index key is
+`(yyyymmdd: i32, position: u32, task id bytes)`, so it iterates in
+(day, position, id) order.
