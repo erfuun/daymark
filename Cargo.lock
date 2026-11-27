@@ -162,7 +162,9 @@ name = "daymark-store"
 version = "0.1.0"
 dependencies = [
  "daymark-core",
+ "jiff",
  "postcard",
+ "proptest",
  "redb",
  "serde",
  "tempfile",

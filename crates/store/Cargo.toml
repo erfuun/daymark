@@ -10,7 +10,9 @@ daymark-core = { workspace = true }
 redb = { workspace = true }
 serde = { workspace = true }
 postcard = { workspace = true }
+jiff = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+proptest = { workspace = true }

@@ -107,3 +107,11 @@ new version. A newer-than-supported file is refused untouched
 `StoreError::Locked`. The `tasks_by_day` index key is
 `(yyyymmdd: i32, position: u32, task id bytes)`, so it iterates in
 (day, position, id) order.
+
+Every task write updates the `tasks` row and its `tasks_by_day` entry in one
+transaction. `move_task` renumbers both affected days so positions stay
+contiguous. `apply_rollover(today)` runs in a single write transaction: it
+reads `last_rollover_day` from `meta`, returns `AlreadyDone` if that is
+`>= today` (also covers a clock that moved backwards), otherwise carries open
+tasks from earlier days onto `today` (via `daymark_core::rollover`) and records
+`today`, all or nothing.

@@ -9,6 +9,7 @@ mod error;
 mod meta;
 mod migrate;
 mod schema;
+mod tasks;
 #[cfg(test)]
 mod tests;
 
@@ -17,6 +18,7 @@ use std::sync::Arc;
 
 pub use error::StoreError;
 pub use meta::{get_meta, set_meta};
+pub use tasks::RolloverOutcome;
 
 /// The schema version this build reads and writes.
 pub const SCHEMA_VERSION: u32 = 1;

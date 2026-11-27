@@ -24,11 +24,14 @@ one per past schema version. The rule: **every schema bump adds a `vN.redb`
 fixture and a test that opens it.** Postcard is not self-describing, so a
 fixture is the only thing that catches an accidental change to a stored type.
 
-`v1.redb` is produced by the ignored test `generate_fixture_v1` (Task 7 fills
-it with one task and one briefing):
+`v1.redb` is produced by the ignored test `generate_fixture_v1`. It holds one
+task plus `last_rollover_day` (no briefing yet: that API arrives with Task 8).
+The test refuses to overwrite an existing fixture unless
+`DAYMARK_REGEN_FIXTURE=1`, so a stray `--ignored` run cannot change a frozen
+file:
 
 ```powershell
-cargo test -p daymark-store -- --ignored generate_fixture_v1
+$env:DAYMARK_REGEN_FIXTURE = "1"; cargo test -p daymark-store -- --ignored generate_fixture_v1
 ```
 
 Recorded GitHub JSON served by a local mock server is added by later tasks.

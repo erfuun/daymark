@@ -4,7 +4,10 @@
 use std::fs;
 use std::path::Path;
 
+use daymark_core::Task;
 use daymark_store::{Store, StoreError, SCHEMA_VERSION};
+use jiff::civil::{date, Date};
+use jiff::Timestamp;
 
 fn db_path(dir: &tempfile::TempDir) -> std::path::PathBuf {
     dir.path().join("x.redb")
@@ -55,27 +58,53 @@ fn second_open_returns_locked() {
     Store::open(&p).unwrap();
 }
 
+const FIXTURE_DAY: (i16, i8, i8) = (2026, 11, 27);
+
+fn fixture_day() -> Date {
+    date(FIXTURE_DAY.0, FIXTURE_DAY.1, FIXTURE_DAY.2)
+}
+
 #[test]
-#[ignore = "enabled in Task 7"]
 fn opens_v1_fixture() {
-    // Enabled in Task 7, once the task API exists and `generate_fixture_v1`
-    // has produced tests/fixtures/v1.redb.
     let d = tempfile::tempdir().unwrap();
     let p = db_path(&d);
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1.redb");
     fs::copy(fixture, &p).unwrap();
     let s = Store::open(&p).unwrap();
     assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
-    // Task 7: assert the fixture task and briefing are readable.
+    let tasks = s.tasks_on(fixture_day()).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].title, "Fixture task");
+    assert_eq!(s.get_task(tasks[0].id).unwrap(), Some(tasks[0].clone()));
+    assert_eq!(s.last_rollover_day().unwrap(), Some(fixture_day()));
 }
 
+/// Regenerates the frozen v1 fixture. Refuses to overwrite an existing file
+/// unless `DAYMARK_REGEN_FIXTURE=1`, so a stray `--ignored` run cannot change
+/// it. Run with:
+///   DAYMARK_REGEN_FIXTURE=1 cargo test -p daymark-store -- --ignored generate_fixture_v1
+///
+/// The fixture holds one task plus meta. It has no briefing yet: the briefing
+/// API arrives in Task 8, which must extend this fixture only through a new
+/// version (v1 stays frozen once committed).
 #[test]
-#[ignore = "run in Task 7 once the task API exists"]
+#[ignore = "run manually to (re)generate tests/fixtures/v1.redb"]
 fn generate_fixture_v1() {
-    // Task 7 extends this to write one task, one briefing and meta, then run:
-    //   cargo test -p daymark-store -- --ignored generate_fixture_v1
-    // For now it writes the meta-only v1 file so the fixture path exists.
     let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1.redb");
-    let _ = fs::remove_file(&target);
-    drop(Store::open(&target).unwrap());
+    if target.exists() {
+        assert_eq!(
+            std::env::var("DAYMARK_REGEN_FIXTURE").as_deref(),
+            Ok("1"),
+            "{} exists; set DAYMARK_REGEN_FIXTURE=1 to overwrite it",
+            target.display()
+        );
+        fs::remove_file(&target).unwrap();
+    }
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let s = Store::open(&target).unwrap();
+    let created = Timestamp::from_second(1_800_000_000).unwrap();
+    let task = Task::new("Fixture task", fixture_day(), 0, created).unwrap();
+    s.insert_task(&task).unwrap();
+    // Records last_rollover_day in meta; nothing is before the fixture day.
+    s.apply_rollover(fixture_day()).unwrap();
 }
