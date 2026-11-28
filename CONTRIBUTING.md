@@ -47,10 +47,11 @@ never an error.
 1. Bump `SCHEMA_VERSION` in `crates/store/src/lib.rs`.
 2. Append a step to `MIGRATIONS` in `crates/store/src/migrate.rs`.
    `MIGRATIONS[i]` takes version `i` to `i + 1`.
-3. Add a `vN.redb` fixture under `crates/store/tests/fixtures/` (the version
-   you are migrating to, written by the code as it stood before the change)
-   and a test in `crates/store/tests/open.rs` that opens it. See "Fixtures"
-   in `docs/testing.md`.
+3. Add a `vN.redb` fixture for the new version under
+   `crates/store/tests/fixtures/`, plus a test in
+   `crates/store/tests/open.rs` that opens it. Keep older fixtures frozen.
+   The generator refuses to overwrite an existing fixture unless
+   `DAYMARK_REGEN_FIXTURE=1` is set; see "Fixtures" in `docs/testing.md`.
 
 ## Adding a data source
 

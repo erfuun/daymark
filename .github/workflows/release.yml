@@ -14,19 +14,28 @@ env:
 jobs:
   release:
     runs-on: windows-latest
+    env:
+      TAG: ${{ github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # rust-toolchain.toml in the repo root pins the channel, target and components.
       - name: Install the pinned toolchain
         shell: pwsh
         run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - name: Check the tag matches the workspace version
+        shell: pwsh
+        run: |
+          $version = $env:TAG.TrimStart("v")
+          $match = Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1
+          if (-not $match) { throw "no version found in Cargo.toml" }
+          $workspace = $match.Matches[0].Groups[1].Value
+          if ($version -ne $workspace) { throw "tag $env:TAG does not match workspace version $workspace" }
       - name: Build
-        run: cargo build --release -p daymark-app
+        run: cargo build --release --locked -p daymark-app
       - name: Package
         shell: pwsh
         run: |
-          $version = "${{ github.ref_name }}".TrimStart("v")
+          $version = $env:TAG.TrimStart("v")
           $dir = "Daymark-Desktop-$version-windows-x64"
           New-Item -ItemType Directory $dir | Out-Null
           Copy-Item target/release/daymark.exe, README.md, LICENSE $dir
@@ -36,7 +45,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $version = "${{ github.ref_name }}".TrimStart("v")
-          gh release create "${{ github.ref_name }}" "Daymark-Desktop-$version-windows-x64.zip" `
-            --title "Daymark Desktop ${{ github.ref_name }}" `
+          $version = $env:TAG.TrimStart("v")
+          gh release create $env:TAG "Daymark-Desktop-$version-windows-x64.zip" `
+            --title "Daymark Desktop $env:TAG" `
             --generate-notes

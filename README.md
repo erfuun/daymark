@@ -13,7 +13,7 @@ written to GitHub.
 1. Download `Daymark-Desktop-<version>-windows-x64.zip` from the project's
    GitHub Releases page (for example `Daymark-Desktop-0.1.0-windows-x64.zip`).
 2. Unzip it anywhere you like. It holds `daymark.exe`, this README and the
-   licence. There is no installer.
+   license. There is no installer.
 3. Run `daymark.exe`. A tray icon appears (it may be in the ^ overflow) and
    the main window opens.
 
