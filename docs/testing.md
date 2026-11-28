@@ -111,15 +111,23 @@ and restart.
 ### Icons
 
 - The tray icon is readable at 100 % and 150 % scaling on both the light and
-  the dark taskbar. At 16 px the rays and the check mark are lost; if the mark
-  reads as a blob, ask for a simplified small-size mark rather than editing
-  the logo.
+  the dark taskbar. At 100 % the tray shows the simplified small mark (sun
+  disc and one wave): the sun and the wave are distinct and there is no grey
+  halo or speckle around them. Above 100 % it shows the full mark.
 - `daymark.exe` shows the icon in Explorer.
 - The main window (and, once it exists, the capture window) shows the icon
   in the taskbar and the title bar.
 
-Icons are generated, not drawn: `cargo xtask icons` reads
-`assets/brand/daymark-mark.webp`, turns the navy background transparent, crops
-to a square and writes `assets/brand/daymark-mark-transparent.png`,
-`crates/app/assets/icons/daymark.ico` (16 to 256 px) and the two tray PNGs. The
-outputs are committed; rerun it only when the source mark changes.
+Icons are generated, not drawn, from two user-supplied sources that are never
+edited. `cargo xtask icons` reads `assets/brand/daymark-mark.webp` (the full
+mark on navy) and `assets/brand/daymark-mark-small.webp` (the simplified small
+mark on a neutral white and grey background), makes each background
+transparent, crops each to a padded square and writes
+`assets/brand/daymark-mark-transparent.png`,
+`assets/brand/daymark-mark-small-transparent.png`,
+`crates/app/assets/icons/daymark.ico` (16, 20 and 24 px from the small mark;
+32 to 256 px from the full mark), `tray-16.png` (small mark) and
+`tray-32.png` (full mark). The outputs are committed; rerun it only when a
+source mark changes. `cargo test -p xtask` checks that both backgrounds key
+out (`background_becomes_transparent`,
+`small_mark_background_becomes_transparent`).

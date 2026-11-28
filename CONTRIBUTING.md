@@ -20,9 +20,12 @@
 
 ## Icons
 
-The app icons are generated from `assets/brand/daymark-mark.webp` with
-`cargo xtask icons`, and the outputs are committed. Rerun it only when the
-source mark changes, and never edit the generated PNG or ICO files by hand.
+The app icons are generated with `cargo xtask icons` from two sources:
+`assets/brand/daymark-mark.webp` (the full mark, for 32 px and up) and
+`assets/brand/daymark-mark-small.webp` (the simplified mark, for 16 to 24 px
+and the 16 px tray icon). Both are the user's files: never edit them. The
+outputs are committed. Rerun the xtask only when a source changes, and never
+edit the generated PNG or ICO files by hand.
 
 ## Adding a migration
 

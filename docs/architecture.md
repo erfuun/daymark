@@ -167,11 +167,19 @@ builds have no console.
 
 ### Icons
 
-`cargo xtask icons` (the `xtask` workspace member) turns
-`assets/brand/daymark-mark.webp` into the committed icon files: it maps each
-pixel's colour distance from the navy `#010614` to alpha (so the glow fades
-out), un-blends the colour from the navy, crops to a padded square and
-resizes with premultiplied alpha. `crates/app/build.rs` embeds
+`cargo xtask icons` (the `xtask` workspace member) turns the two brand marks
+into the committed icon files. For the full mark,
+`assets/brand/daymark-mark.webp`, it maps each pixel's colour distance from
+the navy `#010614` to alpha (so the glow fades out) and un-blends the colour
+from the navy. The simplified small mark, `assets/brand/daymark-mark-small.webp`,
+sits on neutral white and grey noise, so its alpha comes from chroma
+(max - min channel, a smooth ramp from 40 to 140): the saturated sun and wave
+stay and the neutral background goes. Edge pixels have the grey removed and
+are rescaled to the fill's chroma, so no grey halo remains. Both are cropped to
+a padded square and resized with premultiplied alpha. Icons of 24 px and
+below (16, 20 and 24 px in the `.ico`, and `tray-16.png`) come from the small
+mark, where the full mark's rays and check mark would vanish; 32 px and up
+come from the full mark. `crates/app/build.rs` embeds
 `daymark.ico` as resource 1, which gpui-pre-windows loads for its windows,
 plus the "Daymark Desktop" version info. The tray uses `tray-16.png` at
 100 % scaling and `tray-32.png` above it.
