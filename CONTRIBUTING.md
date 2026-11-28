@@ -18,6 +18,12 @@
 - `gpui-pre`, `gpui-pre-platform` and `gpui-component` are pinned with `=`
   versions and upgraded together (ADR 0003).
 
+## Icons
+
+The app icons are generated from `assets/brand/daymark-mark.webp` with
+`cargo xtask icons`, and the outputs are committed. Rerun it only when the
+source mark changes, and never edit the generated PNG or ICO files by hand.
+
 ## Adding a migration
 
 To be written when the store lands.

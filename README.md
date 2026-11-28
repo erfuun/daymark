@@ -21,13 +21,21 @@ To be written.
 
 ## Hotkeys
 
-To be written. Default quick capture: `Ctrl+Alt+Space`.
+To be written. Default quick capture: `Ctrl+Alt+Space`. If another program
+already owns that combo, Daymark runs without a hotkey, says so in the main
+window and the tray tooltip, and you can set another one in `settings.toml`
+(for example `hotkey = "Ctrl+Alt+Shift+F12"`).
 
 ## Where data lives
 
 - Data: `%APPDATA%\Daymark\daymark.redb`
 - Settings: `%APPDATA%\Daymark\settings.toml`
 - Logs: `%LOCALAPPDATA%\Daymark\logs\`
+
+If `settings.toml` has a mistake, Daymark leaves the file as it is, runs on
+the defaults and shows the error. Release builds start with Windows (the
+`Daymark Desktop` entry under `HKCU\...\CurrentVersion\Run`); set
+`autostart = false` to turn that off.
 
 ## Development
 

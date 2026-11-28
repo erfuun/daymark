@@ -31,6 +31,10 @@ planned for v2 (see ADR 0004).
 - **Main thread:** GPUI owns it and its Win32 message loop.
 - **Shell thread:** a dedicated thread that creates the tray icon and the
   global hotkey manager and pumps its own message loop. Details below.
+- **tokio runtime thread:** a 2-worker runtime on its own thread
+  (`runtime.rs`). GPUI tasks hand work to it with `Rt::run`, which returns a
+  future GPUI can await (a oneshot bridge). The engine, octocrab and the `gh`
+  token lookup (`spawn_blocking`) all run there, never on the UI thread.
 - **Background tasks:** GitHub polling runs off the UI thread and posts results
   to the foreground.
 - **Close-to-tray:** closing the main window hides it; tray "Quit" exits.
@@ -88,6 +92,77 @@ and let the user choose another combo.
   panics with `Parking forbidden` unless `cx.executor().allow_parking()` is
   called. Make the runtime handle (`Rt`) swappable: tokio in production, an
   inline or GPUI-executor implementation in tests.
+
+## Startup
+
+`main.rs` runs, in order: single instance, paths, logging, settings, store,
+tokio runtime, engine (without GitHub), shell thread, then the GPUI app with
+the main window. A failure to find the folders, open the store (for example
+`Locked` or `NewerSchema`) or create the tray shows a small error window and
+exits. Once the UI is up, a GPUI task builds `GitHubClient` on the runtime's
+blocking pool (giving up after 20 s); on failure the `GhError` is kept for
+the setup screen and the app runs without GitHub. Only then do the timers start: `Engine::tick` at once
+and every 60 s, and `refresh_board` at once and then again after
+`next_refresh_in(&snapshot)`. Starting the tick after discovery means a
+briefing built at startup can include merged PRs.
+
+In release builds, startup also calls `set_autostart(settings.autostart)`,
+which writes or removes the `Daymark Desktop` value (quoted exe path) under
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` through `auto-launch`.
+Debug builds never touch the registry.
+
+### Single instance
+
+The first instance creates the named mutex `Local\Daymark.SingleInstance`
+and the auto-reset event `Local\Daymark.ShowWindow`. A second launch finds the
+mutex taken, calls `AllowSetForegroundWindow(ASFW_ANY)`, sets the event and
+exits. A small watcher thread in the first instance waits on the event and
+sends `ShellEvent::TrayOpen`, so a second launch shows the main window the
+same way the tray does. An auto-reset event stays set until someone waits, so
+a launch during the first instance's startup is not lost.
+
+### Shell thread interface
+
+`spawn_shell(hotkey, tx)` starts the thread and waits until the tray exists.
+Only a tray failure is an error. An unparseable hotkey falls back to
+`Ctrl+Alt+Space`; a registration failure (including the fallback's) leaves the
+app without a hotkey. Either way the reason is kept in app state for the
+Settings view, and the tray tooltip gets a second line, "No hotkey active".
+The shell thread composes the tooltip from the text the UI sets and the hotkey
+state, so later `set_tooltip` calls cannot drop that note.
+`set_tooltip` and `set_hotkey` queue a command and post a `WM_APP` thread
+message to wake the loop; `set_hotkey` registers the new combo before
+unregistering the old one, so a failure keeps the old hotkey. On Quit the UI
+calls `ShellHandle::shutdown`, which posts `WM_QUIT` and joins the thread, so
+the tray icon is gone before `cx.quit()`.
+
+### Settings file
+
+`settings_file.rs` loads `settings.toml`. A missing file is created with the
+defaults. A file that fails to parse or validate is left untouched: the app
+runs on defaults and keeps the `SettingsError` for the Settings view. Saving
+writes `settings.toml.tmp`, syncs it and renames it over the old file.
+
+### Logging
+
+A daily rolling file `daymark.<date>.log` under `%LOCALAPPDATA%\Daymark\logs`
+(14 files kept), written through a non-blocking writer. The filter is fixed:
+Daymark's crates at `info`, other crates at `warn`, and `hyper`, `h2`,
+`http`, `reqwest`, `octocrab`, `rustls` and `tower` off at every level, since
+their debug output can include request headers and the `Authorization`
+header carries the token. A panic hook writes panics to the log, as release
+builds have no console.
+
+### Icons
+
+`cargo xtask icons` (the `xtask` workspace member) turns
+`assets/brand/daymark-mark.webp` into the committed icon files: it maps each
+pixel's colour distance from the navy `#010614` to alpha (so the glow fades
+out), un-blends the colour from the navy, crops to a padded square and
+resizes with premultiplied alpha. `crates/app/build.rs` embeds
+`daymark.ico` as resource 1, which gpui-pre-windows loads for its windows,
+plus the "Daymark Desktop" version info. The tray uses `tray-16.png` at
+100 % scaling and `tray-32.png` above it.
 
 ## Files on disk
 

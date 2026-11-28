@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/store", "crates/github", "crates/app"]
+members = ["crates/core", "crates/store", "crates/github", "crates/app", "xtask"]
 exclude = ["spikes"]
 
 [workspace.package]
@@ -36,6 +36,17 @@ global-hotkey = "0.10"
 auto-launch = "0.6"
 dirs = "7"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "registry"] }
+tracing-appender = "0.2"
+async-channel = "2"
+# Must match gpui-pre's raw-window-handle so `HasWindowHandle` is the same trait.
+raw-window-handle = "0.6"
+windows-sys = "0.61"
+png = "0.17"
+winresource = "0.1"
+# xtask (icon generation)
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+ico = "0.4"
 # Dev
 proptest = "1"
 tempfile = "3"

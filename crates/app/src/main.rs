@@ -1,7 +1,392 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-// Consumed by the UI tasks that follow.
+//! Daymark Desktop: startup wiring, the main window and close-to-tray.
+
+// Autostart is registered only in release builds.
+#[cfg_attr(debug_assertions, allow(dead_code))]
+mod autostart;
+// Task operations, wrap-up and briefing history are consumed by the UI tasks that follow.
 #[allow(dead_code)]
 mod engine;
+mod logging;
+mod paths;
+mod runtime;
+mod settings_file;
+mod shell;
+mod single_instance;
 
-fn main() {}
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use daymark_core::{Settings, SettingsError, SystemClock};
+use daymark_github::{GhError, GitHubClient, GitHubSource, SystemRunner};
+use daymark_store::Store;
+use gpui::{
+    div, prelude::*, px, size, App, AsyncApp, Bounds, Global, QuitMode, SharedString,
+    TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
+};
+use gpui_component::{button::Button, v_flex, Root};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOW};
+
+use crate::engine::Engine;
+use crate::paths::AppPaths;
+use crate::runtime::Rt;
+use crate::settings_file::{load_settings, LoadedSettings};
+use crate::shell::{spawn_shell, ShellEvent, ShellHandle};
+
+const APP_TITLE: &str = "Daymark Desktop";
+/// How often the engine checks for a new app day.
+const TICK_EVERY: Duration = Duration::from_secs(60);
+/// Longest wait for `gh auth token` at startup before running without GitHub.
+const GH_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// App-wide state, held as a GPUI global.
+struct AppState {
+    engine: Arc<Engine>,
+    rt: Rt,
+    /// The settings in effect, shared with the engine.
+    settings: Arc<RwLock<Settings>>,
+    #[allow(dead_code)]
+    paths: AppPaths,
+    /// Why `settings.toml` was not used, if it was not.
+    settings_error: Option<SettingsError>,
+    /// Why the configured hotkey is not active, if it is not.
+    hotkey_error: Option<String>,
+    /// Why GitHub is not connected, for the setup screen.
+    gh_error: Option<GhError>,
+    /// `None` once shut down for quitting.
+    shell: Option<ShellHandle>,
+    main_window: Option<WindowHandle<Root>>,
+}
+
+impl Global for AppState {}
+
+fn main() {
+    // Bound for the life of the process: dropping it releases the single-instance mutex.
+    let Some(instance) = single_instance::acquire_single_instance() else {
+        // No logging yet: the running instance owns today's log file.
+        let _ = single_instance::signal_running_instance();
+        return;
+    };
+
+    let paths = match AppPaths::from_env() {
+        Ok(p) => p,
+        Err(e) => return fatal(format!("Could not find the app folders: {e}")),
+    };
+    if let Err(e) = paths.create_dirs() {
+        return fatal(format!("Could not create the app folders: {e}"));
+    }
+    // Kept until exit so buffered log lines are flushed.
+    let _log_guard = logging::init(&paths.logs).ok();
+    tracing::info!("Daymark Desktop {} starting", env!("CARGO_PKG_VERSION"));
+
+    let LoadedSettings {
+        settings,
+        error: settings_error,
+    } = load_settings(&paths.settings);
+
+    let store = match Store::open(&paths.db) {
+        Ok(store) => store,
+        Err(e) => {
+            return fatal(format!(
+                "Could not open the database at {}: {e}",
+                paths.db.display()
+            ))
+        }
+    };
+
+    let rt = match Rt::start() {
+        Ok(rt) => rt,
+        Err(e) => return fatal(e),
+    };
+    let hotkey = settings.hotkey.clone();
+    #[cfg_attr(debug_assertions, allow(unused_variables))]
+    let autostart = settings.autostart;
+    let settings = Arc::new(RwLock::new(settings));
+    // GitHub is connected once token discovery finishes on the runtime (see `start_engine`).
+    let engine = Arc::new(Engine::new(
+        store,
+        None,
+        Arc::new(SystemClock),
+        settings.clone(),
+    ));
+
+    let (tx, rx) = async_channel::unbounded();
+    let show_tx = tx.clone();
+    if let Err(e) = instance.watch_show_requests(move || {
+        let _ = show_tx.try_send(ShellEvent::TrayOpen);
+    }) {
+        tracing::warn!("{e}");
+    }
+    let shell = match spawn_shell(&hotkey, tx) {
+        Ok(shell) => shell,
+        Err(e) => return fatal(format!("Could not create the tray icon: {e}")),
+    };
+    let hotkey_error = shell.startup_hotkey_error().map(str::to_string);
+
+    #[cfg(not(debug_assertions))]
+    if let Err(e) = autostart::set_autostart(autostart) {
+        tracing::warn!("{e}");
+    }
+
+    let state = AppState {
+        engine,
+        rt,
+        settings,
+        paths,
+        settings_error,
+        hotkey_error,
+        gh_error: None,
+        shell: Some(shell),
+        main_window: None,
+    };
+
+    gpui_platform::application()
+        // The Windows default quits when the last window closes; the app lives in the tray.
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx| {
+            gpui_component::init(cx);
+            cx.set_global(state);
+            show_main(cx);
+            listen_to_shell(cx, rx);
+            start_engine(cx);
+        });
+    tracing::info!("Daymark Desktop stopped");
+    drop(instance);
+}
+
+/// Routes tray and hotkey events.
+fn listen_to_shell(cx: &mut App, rx: async_channel::Receiver<ShellEvent>) {
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        while let Ok(event) = rx.recv().await {
+            tracing::info!("shell event: {event:?}");
+            cx.update(|cx| match event {
+                ShellEvent::TrayOpen => show_main(cx),
+                // The quick-capture window does not exist yet; the event is only logged.
+                ShellEvent::HotkeyCapture | ShellEvent::TrayQuickAdd => {}
+                ShellEvent::TrayQuit => quit(cx),
+            });
+        }
+    })
+    .detach();
+}
+
+fn quit(cx: &mut App) {
+    // Remove the tray icon before the process goes, or it lingers until hovered.
+    if let Some(shell) = cx.global_mut::<AppState>().shell.take() {
+        shell.shutdown();
+    }
+    cx.quit();
+}
+
+/// Connects GitHub off the UI thread, then runs the day tick and the board poller.
+fn start_engine(cx: &mut App) {
+    let (engine, rt, settings) = {
+        let state = cx.global::<AppState>();
+        (
+            state.engine.clone(),
+            state.rt.clone(),
+            state.settings.clone(),
+        )
+    };
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        // `GitHubClient::new` runs `gh` synchronously: keep it on the blocking pool, and give
+        // up waiting after a while so a hung `gh` cannot hold back the day tick.
+        let client = rt
+            .run(async {
+                let discover =
+                    tokio::task::spawn_blocking(|| GitHubClient::new(Arc::new(SystemRunner), None));
+                match tokio::time::timeout(GH_DISCOVERY_TIMEOUT, discover).await {
+                    Ok(Ok(result)) => result,
+                    Ok(Err(e)) => Err(GhError::Network(format!("token discovery failed: {e}"))),
+                    Err(_) => Err(GhError::Network(format!(
+                        "gh did not answer within {} s",
+                        GH_DISCOVERY_TIMEOUT.as_secs()
+                    ))),
+                }
+            })
+            .await;
+        match client {
+            Ok(client) => {
+                tracing::info!("GitHub connected");
+                engine.set_github(Some(Arc::new(client) as Arc<dyn GitHubSource>));
+            }
+            Err(e) => {
+                tracing::warn!("GitHub not connected: {e}");
+                cx.update(|cx| {
+                    cx.global_mut::<AppState>().gh_error = Some(e);
+                    cx.refresh_windows();
+                });
+            }
+        }
+
+        // Ticks start after discovery, so a briefing built at startup can include merged PRs.
+        let (tick_engine, tick_rt) = (engine.clone(), rt.clone());
+        cx.spawn(async move |cx: &mut AsyncApp| loop {
+            let e = tick_engine.clone();
+            match tick_rt.run(async move { e.tick().await }).await {
+                Ok(Some(_)) => tracing::info!("new briefing ready"),
+                Ok(None) => {}
+                Err(e) => tracing::warn!("day tick failed: {e}"),
+            }
+            cx.background_executor().timer(TICK_EVERY).await;
+        })
+        .detach();
+
+        loop {
+            let e = engine.clone();
+            let wait = match rt.run(async move { e.refresh_board().await }).await {
+                Ok(snapshot) => engine.next_refresh_in(&snapshot),
+                Err(e) => {
+                    tracing::warn!("board refresh failed: {e}");
+                    let poll = settings.read().expect("settings lock").poll_interval_secs;
+                    Duration::from_secs(poll)
+                }
+            };
+            tracing::info!("board refreshed; next refresh in {} s", wait.as_secs());
+            cx.background_executor().timer(wait).await;
+        }
+    })
+    .detach();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Main window and close-to-tray. GPUI cannot hide a window on Windows, so hide and show go
+// through Win32 `ShowWindow` on the window's HWND (FINDINGS §4).
+
+fn hwnd_of(window: &Window) -> Option<HWND> {
+    // UFCS: `Window` also has an inherent `window_handle()` returning `AnyWindowHandle`.
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get() as HWND),
+        _ => None,
+    }
+}
+
+fn hide_window(window: &Window) {
+    if let Some(hwnd) = hwnd_of(window) {
+        // SAFETY: the HWND belongs to a live GPUI window on this thread.
+        unsafe { ShowWindow(hwnd, SW_HIDE) };
+    }
+}
+
+/// Shows the main window, opening it if it does not exist.
+fn show_main(cx: &mut App) {
+    if let Some(handle) = cx.global::<AppState>().main_window {
+        let shown = handle.update(cx, |_, window, _| {
+            if let Some(hwnd) = hwnd_of(window) {
+                // SAFETY: as in `hide_window`.
+                unsafe { ShowWindow(hwnd, SW_SHOW) };
+            }
+            window.activate_window();
+            window.refresh();
+        });
+        if shown.is_ok() {
+            return;
+        }
+    }
+    let bounds = Bounds::centered(None, size(px(960.), px(680.)), cx);
+    let options = WindowOptions {
+        titlebar: Some(TitlebarOptions {
+            title: Some(APP_TITLE.into()),
+            ..Default::default()
+        }),
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        ..Default::default()
+    };
+    let opened = cx.open_window(options, |window, cx| {
+        // Closing hides to the tray; tray "Quit" exits.
+        window.on_window_should_close(cx, |window, _| {
+            hide_window(window);
+            false
+        });
+        let view = cx.new(|_| Placeholder);
+        cx.new(|cx| Root::new(view, window, cx))
+    });
+    match opened {
+        Ok(handle) => cx.global_mut::<AppState>().main_window = Some(handle),
+        Err(e) => tracing::error!("could not open the main window: {e}"),
+    }
+}
+
+/// Stands in for the main views until they exist; lists anything the user should fix.
+struct Placeholder;
+
+impl Render for Placeholder {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = cx.global::<AppState>();
+        let mut problems: Vec<SharedString> = Vec::new();
+        if let Some(e) = &state.settings_error {
+            problems.push(format!("Settings file not used: {e}").into());
+        }
+        if let Some(e) = &state.hotkey_error {
+            problems.push(format!("No quick-capture hotkey: {e}").into());
+        }
+        if let Some(e) = &state.gh_error {
+            problems.push(e.to_string().into());
+        }
+        v_flex()
+            .size_full()
+            .p_6()
+            .gap_3()
+            .child(div().text_xl().child(APP_TITLE))
+            .child("Own your day.")
+            .children(problems)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fatal startup errors.
+
+/// Shows `message` in a small window and returns once the user closes it.
+fn fatal(message: String) {
+    tracing::error!("{message}");
+    gpui_platform::application()
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx| {
+            gpui_component::init(cx);
+            let bounds = Bounds::centered(None, size(px(520.), px(220.)), cx);
+            let options = WindowOptions {
+                titlebar: Some(TitlebarOptions {
+                    title: Some(APP_TITLE.into()),
+                    ..Default::default()
+                }),
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            };
+            let message: SharedString = message.into();
+            let opened = cx.open_window(options, move |window, cx| {
+                window.on_window_should_close(cx, |_, cx| {
+                    cx.quit();
+                    true
+                });
+                let view = cx.new(|_| ErrorView { message });
+                cx.new(|cx| Root::new(view, window, cx))
+            });
+            if let Err(e) = opened {
+                tracing::error!("could not open the error window: {e}");
+                cx.quit();
+            }
+        });
+}
+
+struct ErrorView {
+    message: SharedString,
+}
+
+impl Render for ErrorView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .size_full()
+            .p_6()
+            .gap_3()
+            .child(div().text_lg().child("Daymark Desktop could not start"))
+            .child(self.message.clone())
+            .child(
+                Button::new("quit")
+                    .label("Quit")
+                    .on_click(|_, _, cx| cx.quit()),
+            )
+    }
+}

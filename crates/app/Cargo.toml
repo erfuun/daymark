@@ -4,6 +4,7 @@ description = "Daymark Desktop: the GPUI tray application."
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+build = "build.rs"
 
 [[bin]]
 name = "daymark"
@@ -13,13 +14,34 @@ path = "src/main.rs"
 daymark-core = { workspace = true }
 daymark-store = { workspace = true }
 daymark-github = { workspace = true }
+gpui = { workspace = true }
+gpui-pre-platform = { workspace = true }
+gpui-component = { workspace = true }
 jiff = { workspace = true }
-tokio = { workspace = true, features = ["sync", "time", "macros", "rt"] }
+tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "rt-multi-thread"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tracing-appender = { workspace = true }
+async-channel = { workspace = true }
+raw-window-handle = { workspace = true }
+tray-icon = { workspace = true }
+global-hotkey = { workspace = true }
+auto-launch = { workspace = true }
+dirs = { workspace = true }
+png = { workspace = true }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 daymark-github = { workspace = true, features = ["fake"] }
 async-trait = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "test-util"] }
+
+[build-dependencies]
+winresource = { workspace = true }

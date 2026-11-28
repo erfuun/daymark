@@ -51,7 +51,66 @@ with `SlowMerged`, a test-local `GitHubSource` that delays only
 `merged_by_me_since` and forwards everything else to the fake. The suite stays
 fast and `daymark-github` needs no delay option.
 
+## App shell tests
+
+The shell's pure parts are unit-tested in `crates/app`: settings file load and
+save (`settings_file`), paths (`paths`), the log filter (`logging`, which
+asserts the HTTP crates stay off at every level), hotkey parsing with its
+fallback and the tray tooltip (`shell`), the tokio bridge (`runtime`) and the
+single-instance mutex and show-window event (`single_instance`, with
+test-only object names so a running Daymark is not disturbed). Nothing in the
+suite creates a tray icon, registers a hotkey or touches the registry.
+
+The icon generator has its own test: `cargo test -p xtask` checks that the
+background of the brand mark becomes transparent and the sun stays opaque.
+
 ## Manual tray and hotkey checklist
 
-Later tasks fill this section. Tray and hotkey behaviour is OS-level and is
-checked by hand.
+Tray, hotkey and window behaviour is OS-level and is checked by hand. Run
+`cargo run -p daymark-app` (debug) unless an item says release. Only one
+Daymark runs at a time, and debug and release builds share the lock, so quit
+one before starting the other.
+
+`Ctrl+Alt+Space` is taken by another program on the development machine. If
+the main window says "No quick-capture hotkey", set another combo first, for
+example `hotkey = "Ctrl+Alt+Shift+F12"` in `%APPDATA%\Daymark\settings.toml`,
+and restart.
+
+1. Launch. The tray icon appears (it may be in the ^ overflow), and hovering
+   it shows "Daymark". When no hotkey is active, the tooltip has a second line,
+   "No hotkey active".
+2. Close the main window with X. It disappears from the screen and the
+   taskbar, and `daymark.exe` is still running in Task Manager. Tray, right
+   click, Open: the window comes back. A left click on the tray icon does the
+   same.
+3. Launch a second copy. The first window comes to the front and the second
+   process exits.
+4. With the window hidden, press the hotkey. The log has a line
+   `shell event: HotkeyCapture` (the capture window comes later). Tray, Quick
+   add logs `shell event: TrayQuickAdd`.
+5. Tray, Quit. The process exits and the tray icon disappears without a
+   mouse-over.
+6. (release build) The value `Daymark Desktop` appears under
+   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, holding the quoted
+   path of `daymark.exe`. Debug builds never write it.
+7. A log file `daymark.<date>.log` exists under
+   `%LOCALAPPDATA%\Daymark\logs` and contains no `gho_` and no
+   `authorization`.
+8. (release build) No console window appears on launch, at login autostart,
+   or when the board refreshes (which runs `gh`).
+
+### Icons
+
+- The tray icon is readable at 100 % and 150 % scaling on both the light and
+  the dark taskbar. At 16 px the rays and the check mark are lost; if the mark
+  reads as a blob, ask for a simplified small-size mark rather than editing
+  the logo.
+- `daymark.exe` shows the icon in Explorer.
+- The main window (and, once it exists, the capture window) shows the icon
+  in the taskbar and the title bar.
+
+Icons are generated, not drawn: `cargo xtask icons` reads
+`assets/brand/daymark-mark.webp`, turns the navy background transparent, crops
+to a square and writes `assets/brand/daymark-mark-transparent.png`,
+`crates/app/assets/icons/daymark.ico` (16 to 256 px) and the two tray PNGs. The
+outputs are committed; rerun it only when the source mark changes.
