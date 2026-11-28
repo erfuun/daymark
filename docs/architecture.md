@@ -118,3 +118,34 @@ reads `last_rollover_day` from `meta`, returns `AlreadyDone` if that is
 `>= today` (also covers a clock that moved backwards), otherwise carries open
 tasks from earlier days onto `today` (via `daymark_core::rollover`) and records
 `today`, all or nothing.
+
+## Engine
+
+`daymark-app`'s `engine` module is the orchestration layer. It has no GPUI
+code and takes its store, GitHub source, clock and settings as arguments, so it
+is tested headless with a temp store, `FakeClock` and `FakeGitHub`.
+
+`Engine::tick` is what the app's timer calls (at startup, on wake and about
+once a minute). It holds a mutex for its whole body, so overlapping ticks run
+one at a time. Each tick runs `apply_rollover(today)`, which is a no-op after
+the first call of an app day. Then:
+
+- No `last_briefing_at` marker yet (very first run): record it, return `None`.
+- Marker on an earlier app day than today and no briefing stored for today:
+  build the briefing (window `[marker, now)`), store it, move the marker, return
+  `Some`. The trigger does not depend on how many tasks rollover moved, and a
+  crash between rollover and `put_briefing` is repaired by the next tick.
+- Otherwise `None` (same app day, before the day start, or a clock that moved
+  backwards).
+
+The merged-PR lookup has a 15 s timeout; on timeout, error or no GitHub client
+the briefing's `merged` is `None`. The board comes from the cache, not a fresh
+fetch. `wrap_up` builds the same briefing for today (window from the day start)
+without storing it.
+
+`refresh_board` fetches waiting items, own PRs and one `workflow_runs` call per
+watched repo and workflow, with the three sections running concurrently and
+failing independently. If every section fails, the cache is kept and returned.
+A rate-limit error sets `rate_limited_until` (the latest `reset_at`, or now plus
+60 s without one); `next_refresh_in` returns the poll interval or the time left
+until then, whichever is longer, and the app's poll timer uses it.

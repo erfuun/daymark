@@ -1,0 +1,268 @@
+//! Start of day (rollover and briefing) and wrap-up.
+
+use std::time::Duration;
+
+use daymark_core::{app_day, build_briefing, day_start_instant, Briefing, BriefingInput, MergedPr};
+use daymark_store::StoreError;
+use jiff::{civil::Date, Timestamp};
+
+use super::Engine;
+
+/// How long the morning briefing waits for GitHub's merged-PR list.
+const MERGED_TIMEOUT: Duration = Duration::from_secs(15);
+
+impl Engine {
+    /// Runs rollover and, on a new app day, builds and stores the morning briefing.
+    ///
+    /// The first run ever only records the marker (`last_briefing_at`) and returns `None`.
+    /// After that a briefing is built whenever the marker lies on an earlier app day than today
+    /// and none is stored for today. That does not depend on how many tasks rollover moved, and
+    /// it recovers from a crash between rollover and storing the briefing. Overlapping calls run
+    /// one after another.
+    pub async fn tick(&self) -> Result<Option<Briefing>, StoreError> {
+        let _single_flight = self.tick_lock.lock().await;
+        let now = self.clock.now();
+        let now_ts = now.timestamp();
+        let start = self.day_start();
+        let today = app_day(&now, start);
+
+        self.store.apply_rollover(today)?;
+
+        let Some(marker) = self.store.last_briefing_at()? else {
+            self.store.set_last_briefing_at(now_ts)?;
+            return Ok(None);
+        };
+        // Compare in the current time zone. A clock that went backwards never briefs.
+        if app_day(&marker.to_zoned_datetime(now.time_zone().clone()), start) >= today {
+            return Ok(None);
+        }
+        if self.store.briefing(today)?.is_some() {
+            // Stored by a tick that crashed before moving the marker.
+            self.store.set_last_briefing_at(now_ts)?;
+            return Ok(None);
+        }
+
+        let briefing = self.compose(today, marker, now_ts).await?;
+        self.store.put_briefing(&briefing)?;
+        self.store.set_last_briefing_at(now_ts)?;
+        Ok(Some(briefing))
+    }
+
+    /// Builds the briefing for the current app day so far (since the day started). Not stored.
+    pub async fn wrap_up(&self) -> Result<Briefing, StoreError> {
+        let now = self.clock.now();
+        let today = app_day(&now, self.day_start());
+        let since = day_start_instant(today, self.day_start(), now.time_zone());
+        self.compose(today, since, now.timestamp()).await
+    }
+
+    /// Cached board snapshot, if any.
+    pub fn cached_board(&self) -> Result<Option<daymark_core::BoardSnapshot>, StoreError> {
+        self.store.board()
+    }
+
+    /// Days that have a stored briefing, newest first.
+    pub fn briefing_days(&self) -> Result<Vec<Date>, StoreError> {
+        self.store.briefing_days()
+    }
+
+    /// The stored briefing for `day`.
+    pub fn briefing(&self, day: Date) -> Result<Option<Briefing>, StoreError> {
+        self.store.briefing(day)
+    }
+
+    async fn compose(
+        &self,
+        today: Date,
+        since: Timestamp,
+        until: Timestamp,
+    ) -> Result<Briefing, StoreError> {
+        let merged = self.merged_since(since).await;
+        let completed = self.store.completed_between(since, until)?;
+        let tasks = self.store.tasks_on(today)?;
+        let board = self.store.board()?;
+        Ok(build_briefing(BriefingInput {
+            day: today,
+            since,
+            until,
+            completed: &completed,
+            today: &tasks,
+            merged,
+            board: board.as_ref(),
+        }))
+    }
+
+    /// `None` when there is no client, GitHub errors, or it takes longer than 15 s.
+    async fn merged_since(&self, since: Timestamp) -> Option<Vec<MergedPr>> {
+        let gh = self.github()?;
+        match tokio::time::timeout(MERGED_TIMEOUT, gh.merged_by_me_since(since)).await {
+            Ok(Ok(list)) => Some(list),
+            Ok(Err(e)) => {
+                tracing::warn!("merged PR lookup failed: {e}");
+                None
+            }
+            Err(_) => {
+                tracing::warn!("merged PR lookup timed out");
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use daymark_github::GhError;
+    use jiff::ToSpan;
+
+    use crate::engine::testutil::*;
+
+    #[tokio::test]
+    async fn first_run_sets_marker_no_briefing() {
+        let h = harness(DAY1);
+        assert!(h.engine.tick().await.unwrap().is_none());
+        assert!(h.engine.briefing_days().unwrap().is_empty());
+        assert!(h.engine.store.last_briefing_at().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn new_day_builds_one_briefing() {
+        let h = harness(DAY1);
+        assert!(h.engine.tick().await.unwrap().is_none());
+        let day = h.engine.today();
+        let a = h.engine.add_task("A", day).unwrap();
+        h.engine.add_task("B", day).unwrap();
+        h.engine.complete_task(a.id).unwrap();
+        h.clock.advance(1.day());
+        let b = h.engine.tick().await.unwrap().expect("briefing");
+        let completed: Vec<_> = b.completed.iter().map(|l| l.title.as_str()).collect();
+        assert_eq!(completed, ["A"]);
+        assert_eq!(b.carried_over.len(), 1);
+        assert_eq!(b.carried_over[0].title, "B");
+        assert_eq!(b.carried_over[0].carried_over, 1);
+        assert_eq!(b.day, h.engine.today());
+        assert_eq!(h.engine.briefing(b.day).unwrap().unwrap(), b);
+        assert!(h.engine.tick().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn tick_after_sleep_across_midnight_rolls_once() {
+        let h = harness("2026-03-02T23:00:00+03:30[Asia/Tehran]");
+        assert!(h.engine.tick().await.unwrap().is_none());
+        h.engine.add_task("B", h.engine.today()).unwrap();
+        h.clock
+            .set("2026-03-04T10:00:00+03:30[Asia/Tehran]".parse().unwrap());
+        let b = h.engine.tick().await.unwrap().expect("briefing");
+        assert_eq!(b.carried_over.len(), 1);
+        assert_eq!(b.carried_over[0].carried_over, 1);
+        assert!(h.engine.tick().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn new_day_with_no_open_tasks_still_briefs() {
+        let h = harness(DAY1);
+        h.engine.tick().await.unwrap();
+        h.clock.advance(1.day());
+        let b = h.engine.tick().await.unwrap().expect("briefing");
+        assert!(b.today.is_empty() && b.completed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn briefing_built_after_crash_between_rollover_and_store() {
+        let h = harness(DAY1);
+        h.engine.tick().await.unwrap();
+        h.engine.add_task("B", h.engine.today()).unwrap();
+        h.clock.advance(1.day());
+        // Simulate a crash after rollover but before the briefing was stored.
+        let day2 = h.engine.today();
+        h.engine.store.apply_rollover(day2).unwrap();
+        assert!(h.engine.briefing(day2).unwrap().is_none());
+        let b = h.engine.tick().await.unwrap().expect("briefing");
+        assert_eq!(b.carried_over.len(), 1);
+        assert!(h.engine.briefing(day2).unwrap().is_some());
+        assert!(h.engine.tick().await.unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_ticks_build_one_briefing() {
+        let h = harness_slow(DAY1, Duration::from_secs(1));
+        h.engine.tick().await.unwrap();
+        h.clock.advance(1.day());
+        let (a, b) = tokio::join!(h.engine.tick(), h.engine.tick());
+        let some = [a.unwrap(), b.unwrap()]
+            .into_iter()
+            .filter(Option::is_some)
+            .count();
+        assert_eq!(some, 1);
+        assert_eq!(h.engine.briefing_days().unwrap().len(), 1);
+        assert_eq!(h.gh.merged_by_me_since_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn before_day_start_is_still_yesterday() {
+        let h = harness(DAY1);
+        h.engine.tick().await.unwrap();
+        h.clock
+            .set("2026-03-03T03:30:00+03:30[Asia/Tehran]".parse().unwrap());
+        assert!(h.engine.tick().await.unwrap().is_none());
+        assert!(h.engine.briefing_days().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn briefing_built_when_github_down() {
+        let h = harness(DAY1);
+        h.engine.tick().await.unwrap();
+        h.gh.set_merged_by_me_since(Err(GhError::Network("down".into())));
+        h.clock.advance(1.day());
+        let b = h.engine.tick().await.unwrap().expect("briefing");
+        assert_eq!(b.merged, None);
+        assert!(h.engine.briefing(b.day).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn briefing_without_github_client() {
+        let h = harness_no_github(DAY1);
+        h.engine.tick().await.unwrap();
+        h.clock.advance(1.day());
+        let b = h.engine.tick().await.unwrap().expect("briefing");
+        assert_eq!(b.merged, None);
+    }
+
+    #[tokio::test]
+    async fn briefing_merged_is_some_when_github_answers() {
+        let h = harness(DAY1);
+        h.engine.tick().await.unwrap();
+        h.clock.advance(1.day());
+        let b = h.engine.tick().await.unwrap().expect("briefing");
+        assert_eq!(b.merged, Some(vec![]));
+        assert_eq!(h.gh.merged_since_args().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_merged_lookup_times_out() {
+        let h = harness_slow(DAY1, Duration::from_secs(60));
+        h.engine.tick().await.unwrap();
+        h.clock.advance(1.day());
+        let b = h.engine.tick().await.unwrap().expect("briefing");
+        assert_eq!(b.merged, None);
+    }
+
+    #[tokio::test]
+    async fn wrap_up_covers_today_only() {
+        let h = harness(DAY1);
+        let day = h.engine.today();
+        let old = h.engine.add_task("yesterday", day).unwrap();
+        h.engine.complete_task(old.id).unwrap();
+        h.clock.advance(1.day());
+        let new = h.engine.add_task("today", h.engine.today()).unwrap();
+        h.clock.advance(1.hour());
+        h.engine.complete_task(new.id).unwrap();
+        h.clock.advance(1.hour());
+        let b = h.engine.wrap_up().await.unwrap();
+        let completed: Vec<_> = b.completed.iter().map(|l| l.title.as_str()).collect();
+        assert_eq!(completed, ["today"]);
+        assert_eq!(b.day, h.engine.today());
+        assert!(h.engine.briefing_days().unwrap().is_empty());
+    }
+}

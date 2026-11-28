@@ -10,3 +10,16 @@ name = "daymark"
 path = "src/main.rs"
 
 [dependencies]
+daymark-core = { workspace = true }
+daymark-store = { workspace = true }
+daymark-github = { workspace = true }
+jiff = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time", "macros", "rt"] }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+daymark-github = { workspace = true, features = ["fake"] }
+async-trait = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "test-util"] }
