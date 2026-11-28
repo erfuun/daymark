@@ -5,6 +5,8 @@
 //! files forward, copying the file to `<name>.bak-v<old>` first.
 #![warn(missing_docs)]
 
+mod briefings;
+mod cache;
 mod error;
 mod meta;
 mod migrate;

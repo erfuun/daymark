@@ -270,3 +270,17 @@ mod index_invariant {
         }
     }
 }
+
+#[test]
+fn garbage_board_cache_is_miss() {
+    let d = tempfile::tempdir().unwrap();
+    let s = Store::open(&d.path().join("x.redb")).unwrap();
+    let tx = s.db().begin_write().unwrap();
+    {
+        let mut t = tx.open_table(crate::schema::GITHUB_CACHE).unwrap();
+        t.insert("board.v1", &[0xff_u8, 0xfe, 0x01, 0x02, 0x03][..])
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    assert_eq!(s.board().unwrap(), None);
+}
