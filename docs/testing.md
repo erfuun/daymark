@@ -34,7 +34,11 @@ file:
 $env:DAYMARK_REGEN_FIXTURE = "1"; cargo test -p daymark-store -- --ignored generate_fixture_v1
 ```
 
-Recorded GitHub JSON served by a local mock server is added by later tasks.
+GitHub: `crates/github/tests/client.rs` serves hand-written JSON from
+`crates/github/tests/fixtures/` (see its README for provenance) through a
+wiremock server, with a fake `CommandRunner` standing in for `gh`. The
+`fake` feature exposes `FakeGitHub` (settable responses, call counters) to
+app tests.
 
 ## Manual tray and hotkey checklist
 

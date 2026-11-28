@@ -1,0 +1,30 @@
+query Search($q: String!, $first: Int!) {
+  search(query: $q, type: ISSUE, first: $first) {
+    nodes {
+      __typename
+      ... on PullRequest {
+        number
+        title
+        url
+        updatedAt
+        author { login }
+        repository { nameWithOwner }
+        isDraft
+        reviewDecision
+        mergeable
+        mergedAt
+        commits(last: 1) {
+          nodes { commit { statusCheckRollup { state } } }
+        }
+      }
+      ... on Issue {
+        number
+        title
+        url
+        updatedAt
+        author { login }
+        repository { nameWithOwner }
+      }
+    }
+  }
+}

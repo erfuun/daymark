@@ -1,0 +1,4 @@
+{"data":{"search":{"nodes":[
+{"__typename":"PullRequest","number":5,"title":"Add retry to uploader","url":"https://github.com/acme/api/pull/5","updatedAt":"2026-11-26T09:30:00Z","author":{"login":"alice"},"repository":{"nameWithOwner":"acme/api"},"isDraft":false,"reviewDecision":"REVIEW_REQUIRED","mergeable":"MERGEABLE","mergedAt":null,"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}},
+{"__typename":"PullRequest","number":9,"title":"Fix header overflow","url":"https://github.com/acme/web/pull/9","updatedAt":"2026-11-25T18:00:00Z","author":null,"repository":{"nameWithOwner":"acme/web"},"isDraft":false,"reviewDecision":null,"mergeable":"UNKNOWN","mergedAt":null,"commits":{"nodes":[]}}
+]}}}

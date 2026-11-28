@@ -1,0 +1,4 @@
+{"data":{"search":{"nodes":[
+{"__typename":"PullRequest","number":5,"title":"Add retry to uploader","url":"https://github.com/acme/api/pull/5","updatedAt":"2026-11-26T09:30:00Z","author":{"login":"alice"},"repository":{"nameWithOwner":"acme/api"}},
+{"__typename":"Issue","number":12,"title":"Uploader hangs on slow links","url":"https://github.com/acme/api/issues/12","updatedAt":"2026-11-24T08:00:00Z","author":{"login":"bob"},"repository":{"nameWithOwner":"acme/api"}}
+]}}}

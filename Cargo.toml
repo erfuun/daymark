@@ -21,7 +21,10 @@ postcard = { version = "1", features = ["alloc"] }
 jiff = { version = "1", features = ["serde"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 # GitHub and async
-octocrab = "0.54"
+# Lean feature set: drops `retry` (daymark-github does its own single 401 retry and wants exact request
+# counts), `tracing` and the `jwt-aws-lc-rs` default (no GitHub App auth, no aws-lc build).
+octocrab = { version = "0.54", default-features = false, features = ["default-client", "follow-redirect", "rustls", "rustls-ring", "timeout"] }
+serde_json = "1"
 tokio = "1"
 secrecy = "0.10"
 async-trait = "0.1"

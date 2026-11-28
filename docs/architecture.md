@@ -13,7 +13,10 @@ daymark/
                Takes a `Clock` trait for time.
     store/     redb-backed typed store, index tables, migrations.
     github/    `GitHubSource` trait + octocrab implementation + token
-               discovery via `gh auth token`.
+               discovery via `gh auth token`. Requests use octocrab's raw
+               `_post`/`_get` so status and rate-limit headers stay visible;
+               a 401 re-discovers the token once. Feature `fake` adds
+               `FakeGitHub` for app tests.
     app/       GPUI binary (`daymark.exe`): windows, views, tray/hotkey
                thread, poller, autostart.
   docs/        architecture, decisions, specs, testing

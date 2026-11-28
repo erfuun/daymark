@@ -1,0 +1,5 @@
+{"data":{"search":{"nodes":[
+{"__typename":"PullRequest","number":30,"title":"Old merge","url":"https://github.com/acme/api/pull/30","updatedAt":"2026-11-10T10:00:00Z","author":{"login":"me"},"repository":{"nameWithOwner":"acme/api"},"mergedAt":"2026-11-10T10:00:00Z"},
+{"__typename":"PullRequest","number":31,"title":"Ship the thing","url":"https://github.com/acme/api/pull/31","updatedAt":"2026-11-21T10:00:00Z","author":{"login":"me"},"repository":{"nameWithOwner":"acme/api"},"mergedAt":"2026-11-21T10:00:00Z"},
+{"__typename":"PullRequest","number":32,"title":"Ship another","url":"https://github.com/acme/web/pull/32","updatedAt":"2026-11-25T10:00:00Z","author":{"login":"me"},"repository":{"nameWithOwner":"acme/web"},"mergedAt":"2026-11-25T10:00:00Z"}
+]}}}

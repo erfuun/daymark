@@ -1,0 +1,5 @@
+HTTP/2 403
+x-ratelimit-limit: 5000
+x-ratelimit-remaining: 0
+x-ratelimit-reset: 1795000000
+x-ratelimit-resource: graphql
