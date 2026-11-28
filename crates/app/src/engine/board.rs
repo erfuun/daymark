@@ -15,6 +15,9 @@ const RUNS_LIMIT: u8 = 5;
 /// Backoff when GitHub rate-limits us without saying when the limit resets.
 const DEFAULT_BACKOFF: SignedDuration = SignedDuration::from_secs(60);
 
+/// Longest the poll timer is held back, whatever reset time GitHub claims.
+const MAX_BACKOFF: Duration = Duration::from_secs(3600);
+
 type Runs = Result<Vec<WorkflowRun>, GhError>;
 
 impl Engine {
@@ -79,15 +82,24 @@ impl Engine {
         };
 
         let until = rate_limited_until(&errors, now);
-        *self.backoff_until.lock().expect("backoff lock") = until;
         let mut snapshot = snapshot;
         snapshot.rate_limited_until = until;
 
         let all_failed = snapshot.waiting.is_err()
             && snapshot.my_prs.is_err()
             && snapshot.deploys.iter().all(|d| d.runs.is_err());
+        {
+            // A refresh that got nothing back for another reason must not wipe a backoff.
+            let mut backoff = self.backoff_until.lock().expect("backoff lock");
+            if !all_failed || until.is_some() {
+                *backoff = until;
+            }
+        }
         if all_failed {
-            return Ok(self.store.board()?.unwrap_or(snapshot));
+            // Show the current backoff on the returned copy only; the cache stays untouched.
+            let mut shown = self.store.board()?.unwrap_or(snapshot);
+            shown.rate_limited_until = *self.backoff_until.lock().expect("backoff lock");
+            return Ok(shown);
         }
         self.store.put_board(&snapshot)?;
         Ok(snapshot)
@@ -110,7 +122,7 @@ impl Engine {
             .max()
             .and_then(|until| Duration::try_from(until.duration_since(now)).ok())
             .unwrap_or_default();
-        poll.max(wait)
+        poll.max(wait.min(MAX_BACKOFF))
     }
 }
 
@@ -264,7 +276,43 @@ mod tests {
         h.gh.set_waiting_on_me(Err(limited.clone()));
         h.gh.set_my_open_prs(Err(limited));
         let kept = h.engine.refresh_board().await.unwrap();
-        assert_eq!(kept, good);
+        let mut expected = good.clone();
+        expected.rate_limited_until = Some(reset);
+        assert_eq!(kept, expected);
+        // The cache itself is untouched.
+        assert_eq!(h.engine.cached_board().unwrap().unwrap(), good);
         assert!(h.engine.next_refresh_in(&kept) > std::time::Duration::from_secs(290));
+    }
+
+    #[tokio::test]
+    async fn next_refresh_is_clamped_to_one_hour() {
+        let h = harness(DAY1);
+        let reset = h.clock.now().timestamp() + SignedDuration::from_hours(48);
+        h.gh.set_waiting_on_me(Err(GhError::RateLimited {
+            reset_at: Some(reset),
+        }));
+        let snap = h.engine.refresh_board().await.unwrap();
+        assert_eq!(
+            h.engine.next_refresh_in(&snap),
+            std::time::Duration::from_secs(3600)
+        );
+    }
+
+    #[tokio::test]
+    async fn other_failure_inside_window_keeps_backoff() {
+        let h = harness(DAY1);
+        let reset = h.clock.now().timestamp() + SignedDuration::from_mins(10);
+        let limited = GhError::RateLimited {
+            reset_at: Some(reset),
+        };
+        h.gh.set_waiting_on_me(Err(limited.clone()));
+        h.gh.set_my_open_prs(Err(limited));
+        h.engine.refresh_board().await.unwrap();
+        // Next refresh fails entirely, but not because of a rate limit.
+        h.gh.set_waiting_on_me(Err(GhError::Network("x".into())));
+        h.gh.set_my_open_prs(Err(GhError::Network("x".into())));
+        let snap = h.engine.refresh_board().await.unwrap();
+        assert_eq!(snap.rate_limited_until, Some(reset));
+        assert!(h.engine.next_refresh_in(&snap) > std::time::Duration::from_secs(590));
     }
 }

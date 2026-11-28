@@ -36,9 +36,10 @@ impl Engine {
         if app_day(&marker.to_zoned_datetime(now.time_zone().clone()), start) >= today {
             return Ok(None);
         }
-        if self.store.briefing(today)?.is_some() {
-            // Stored by a tick that crashed before moving the marker.
-            self.store.set_last_briefing_at(now_ts)?;
+        if let Some(existing) = self.store.briefing(today)? {
+            // Stored by a tick that crashed before moving the marker. Resume from the end of
+            // that briefing's window so PRs merged since then still show up in the next one.
+            self.store.set_last_briefing_at(existing.until)?;
             return Ok(None);
         }
 
@@ -51,8 +52,9 @@ impl Engine {
     /// Builds the briefing for the current app day so far (since the day started). Not stored.
     pub async fn wrap_up(&self) -> Result<Briefing, StoreError> {
         let now = self.clock.now();
-        let today = app_day(&now, self.day_start());
-        let since = day_start_instant(today, self.day_start(), now.time_zone());
+        let start = self.day_start();
+        let today = app_day(&now, start);
+        let since = day_start_instant(today, start, now.time_zone());
         self.compose(today, since, now.timestamp()).await
     }
 
@@ -182,6 +184,20 @@ mod tests {
         assert_eq!(b.carried_over.len(), 1);
         assert!(h.engine.briefing(day2).unwrap().is_some());
         assert!(h.engine.tick().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn recovery_resumes_marker_from_stored_briefing_window() {
+        let h = harness(DAY1);
+        h.engine.tick().await.unwrap();
+        h.clock.advance(1.day());
+        let b = h.engine.tick().await.unwrap().expect("briefing");
+        // Crash after put_briefing, before the marker moved: marker is old again.
+        let old = b.since;
+        h.engine.store.set_last_briefing_at(old).unwrap();
+        h.clock.advance(2.hours());
+        assert!(h.engine.tick().await.unwrap().is_none());
+        assert_eq!(h.engine.store.last_briefing_at().unwrap(), Some(b.until));
     }
 
     #[tokio::test(start_paused = true)]
