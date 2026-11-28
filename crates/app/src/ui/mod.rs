@@ -79,7 +79,8 @@ pub struct UiDeps {
     pub board: Entity<BoardModel>,
     /// How "Try again" on the GitHub setup screen connects.
     pub connect_gh: GhConnector,
-    /// A new day's briefing waiting for the main window, and whether that window is on screen.
+    /// A new day's briefing waiting for the main window, and whether that window is shown (not
+    /// in the tray). `MainWindow` checks for minimized itself.
     pub inbox: Entity<BriefingInbox>,
 }
 

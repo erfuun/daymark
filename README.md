@@ -79,8 +79,9 @@ starts. The briefing covers everything since the previous one:
   are failing CI.
 
 Daymark never pops up for it. If the window is open, it switches to the
-briefing. If the window is in the tray, the briefing is the first thing you
-see the next time you open it, even if Daymark restarted in between.
+briefing. If the window is in the tray or minimized, the briefing is the
+first thing you see the next time you open or restore it, even if Daymark
+restarted in between.
 
 - **Dismiss** goes to Today.
 - **Copy as Markdown** puts the briefing on the clipboard as Markdown and

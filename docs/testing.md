@@ -189,6 +189,14 @@ gpui-component's `Root`, as in the app.
     the list stays, and the good day still opens. A key that is not a date
     fails `briefing_days`. Its error shows where the list would be, and a new
     day's briefing still shows beside it.
+  - **Minimized.** `MainWindow::set_minimized_probe` replaces `IsIconic`
+    with a test flag. While "minimized" (and deactivated) a new briefing
+    stays in the inbox, Today stays, and it is not marked seen. Restoring is
+    an activation alone, with no `show_main`, and it opens the briefing and
+    marks it seen. With the activation hook disabled, that step fails. Tray
+    Open on a minimized window opens it too. The visibility hook is not
+    covered here: the test platform's `simulate_visibility_change` cannot be
+    reached from outside gpui. Briefing checklist item 11 covers it.
   - **Restarts (Ruling 35).** `briefed_store` builds day 2's briefing with a
     plain engine, as a run that stayed in the tray would. It closes the
     engine, and a fresh `Setup` opens the same file later that day. The test
@@ -438,6 +446,17 @@ in Settings afterwards.
     the briefing. With `--autostart`, it is instead the first screen of the
     first tray open. Open it once, quit and start again: it now stays on
     Today, and the briefing is under Briefings.
+11. Minimized. Get a new briefing as in item 2, but minimize the main window
+    to the taskbar instead of closing it to the tray.
+    1. Past the hour, the window stays minimized and nothing flashes.
+    2. Quit and restart, and the briefing is still offered (it was not marked
+       seen). Alternatively, skip the restart and go on.
+    3. Restore the window by clicking its taskbar button: it opens on the
+       briefing. Try Win+D twice (show desktop, then back) as well: the
+       restore that brings it back opens the briefing too. The log has
+       "opening the briefing for ..." once per briefing.
+    4. Repeat, restoring with tray Open instead: it opens on the briefing
+       too.
 
 ### Icons
 

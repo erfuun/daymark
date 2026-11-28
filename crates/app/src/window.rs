@@ -36,6 +36,13 @@ pub fn hwnd_of(window: &Window) -> Option<HWND> {
     }
 }
 
+/// Whether the window is minimized (iconic). `false` off Windows' platform (GPUI's test
+/// platform), where tests inject their own probe.
+pub fn is_minimized(window: &Window) -> bool {
+    // SAFETY: the HWND belongs to a live GPUI window on this thread; `IsIconic` only reads.
+    hwnd_of(window).is_some_and(|hwnd| unsafe { IsIconic(hwnd) != 0 })
+}
+
 /// Hides the window (close to tray).
 pub fn hide_window(window: &Window) {
     if let Some(hwnd) = hwnd_of(window) {

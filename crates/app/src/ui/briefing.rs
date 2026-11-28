@@ -4,8 +4,8 @@
 //! same view, unsaved.
 //!
 //! A new day's briefing goes through [`BriefingInbox`] (Ruling 34). It never shows or raises
-//! the window itself: an open window switches to it, and a hidden one (in the tray, or not yet
-//! created after a login start) opens on it the next time it is shown. Opening it records the
+//! the window itself: an open window switches to it, and a hidden one (in the tray, minimized,
+//! or not yet created after a login start) opens on it the next time it is shown or restored. Opening it records the
 //! day as seen in the store, and a new run offers today's briefing again until it has been seen
 //! (Ruling 35), so a restart before the first open does not lose the first screen.
 
@@ -61,7 +61,8 @@ impl BriefingInbox {
         cx.notify();
     }
 
-    /// The main window was shown (`true`) or hidden to the tray (`false`).
+    /// The main window was shown (`true`) or hidden to the tray (`false`). A minimized window
+    /// still counts as shown here; `MainWindow` checks that itself before it takes a briefing.
     pub fn set_main_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         self.main_visible = visible;
         cx.notify();
@@ -1084,6 +1085,72 @@ mod tests {
         draw(cx);
         assert!(cx.debug_bounds("history-error").is_some());
         assert!(cx.debug_bounds("Done: Write ADRs").is_some());
+    }
+
+    /// A minimized window is not on screen: the briefing waits, unseen, and opens when the
+    /// window is restored from the taskbar (an activation, no `show_main`) or shown.
+    #[gpui::test]
+    async fn minimized_window_keeps_the_briefing_pending(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let s = setup(cx, None);
+        day_one(&s).await;
+        let (main, cx) = open_main(cx, &s);
+        show_main(&s, cx);
+        let minimized = Rc::new(Cell::new(false));
+        let probe = minimized.clone();
+        main.update(cx, |m, _| {
+            m.set_minimized_probe(Rc::new(move |_: &gpui::Window| probe.get()))
+        });
+
+        // Minimized: it loses activation and is iconic.
+        minimized.set(true);
+        cx.deactivate_window();
+        let b = next_day(&s).await;
+        deliver(&s, b.clone(), cx);
+        assert_eq!(pending(&s, cx), Some(b.clone()), "waits while minimized");
+        assert_eq!(section(&main, cx), Section::Today);
+        assert_eq!(
+            s.deps.engine.unseen_briefing_today().unwrap(),
+            Some(b.clone()),
+            "not marked seen"
+        );
+
+        // Restored from the taskbar: Windows restores and activates it.
+        minimized.set(false);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert_eq!(section(&main, cx), Section::Briefings);
+        assert_eq!(pending(&s, cx), None);
+        assert_eq!(s.deps.engine.unseen_briefing_today().unwrap(), None);
+    }
+
+    /// Tray Open on a minimized window restores it (`show_window`) and opens the briefing.
+    #[gpui::test]
+    async fn tray_open_on_a_minimized_window_opens_the_briefing(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let s = setup(cx, None);
+        day_one(&s).await;
+        let (main, cx) = open_main(cx, &s);
+        show_main(&s, cx);
+        let minimized = Rc::new(Cell::new(true));
+        let probe = minimized.clone();
+        main.update(cx, |m, _| {
+            m.set_minimized_probe(Rc::new(move |_: &gpui::Window| probe.get()))
+        });
+        cx.deactivate_window();
+        let b = next_day(&s).await;
+        deliver(&s, b.clone(), cx);
+        assert_eq!(pending(&s, cx), Some(b));
+
+        // `show_window` answers an iconic window with SW_RESTORE.
+        minimized.set(false);
+        show_main(&s, cx);
+        assert_eq!(section(&main, cx), Section::Briefings);
+        assert_eq!(pending(&s, cx), None);
     }
 
     /// Later on day 2 (`DAY1` plus a day is 09:00): the app has restarted.

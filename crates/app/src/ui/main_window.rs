@@ -2,6 +2,8 @@
 //! the right. A new day's briefing from the [`BriefingInbox`](super::BriefingInbox) opens on
 //! Briefings once the window is on screen (Ruling 34).
 
+use std::rc::Rc;
+
 use daymark_core::Briefing;
 use gpui::{div, prelude::*, px, Context, Entity, SharedString, Subscription, Window};
 use gpui_component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
@@ -12,7 +14,10 @@ use super::briefing::{BriefingDismissed, BriefingKind, BriefingView};
 use super::settings_view::{SettingsSaved, SettingsView};
 use super::tasks_view::{TasksMode, TasksView, WrapUpRequested};
 use super::{apply_theme, UiDeps};
-use crate::window::hide_window;
+use crate::window::{hide_window, is_minimized};
+
+/// Says whether the window is minimized. Win32 `IsIconic` in the app; tests inject a fake.
+type MinimizedProbe = Rc<dyn Fn(&Window) -> bool>;
 
 /// A sidebar entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +62,7 @@ pub struct MainWindow {
     board: Entity<BoardView>,
     settings: Entity<SettingsView>,
     briefing: Entity<BriefingView>,
+    minimized: MinimizedProbe,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -100,7 +106,24 @@ impl MainWindow {
             this.dismiss_briefing(cx)
         });
         // A new day's briefing, or the window coming on screen with one waiting.
-        let inbox = cx.observe(&deps.inbox, |this, _, cx| this.take_briefing(cx));
+        let inbox = cx.observe_in(&deps.inbox, window, |this, _, window, cx| {
+            this.take_briefing(window, cx)
+        });
+        // Restoring a minimized window from the taskbar does not go through `show_main`. A
+        // briefing that waited while it was minimized opens on whichever comes last: the
+        // activation, or GPUI's visibility report. Windows can send `WM_ACTIVATE` while the
+        // window is still iconic. GPUI reports visibility (`IsWindowVisible && !IsIconic`)
+        // after `WM_SIZE`, once the restore is done.
+        let activated = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.take_briefing(window, cx);
+            }
+        });
+        let restored = cx.observe_window_visibility(window, |this, visibility, window, cx| {
+            if visibility.is_visible() {
+                this.take_briefing(window, cx);
+            }
+        });
         tracing::info!("main window views ready");
         MainWindow {
             deps,
@@ -109,6 +132,7 @@ impl MainWindow {
             board,
             settings,
             briefing,
+            minimized: Rc::new(is_minimized),
             _subscriptions: vec![
                 appearance,
                 problems,
@@ -117,6 +141,8 @@ impl MainWindow {
                 wrap_up,
                 dismissed,
                 inbox,
+                activated,
+                restored,
             ],
         }
     }
@@ -154,9 +180,13 @@ impl MainWindow {
     }
 
     /// Takes the inbox's briefing once the window is on screen, opens it and records it as
-    /// seen, so a restart does not offer it again (Ruling 35). Every briefing from the inbox
-    /// comes through here, so Dismiss needs no record of its own.
-    fn take_briefing(&mut self, cx: &mut Context<Self>) {
+    /// seen, so a restart does not offer it again (Ruling 35). On screen means shown (not in
+    /// the tray) and not minimized: a minimized window leaves it waiting, unseen. Every
+    /// briefing from the inbox comes through here, so Dismiss needs no record of its own.
+    fn take_briefing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if (self.minimized)(window) {
+            return;
+        }
         let inbox = self.deps.inbox.clone();
         let Some(briefing) = inbox.update(cx, |i, _| i.take_if_visible()) else {
             return;
@@ -273,6 +303,10 @@ impl MainWindow {
 
     pub fn briefing_view(&self) -> Entity<BriefingView> {
         self.briefing.clone()
+    }
+
+    pub fn set_minimized_probe(&mut self, probe: MinimizedProbe) {
+        self.minimized = probe;
     }
 }
 

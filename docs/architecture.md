@@ -412,6 +412,17 @@ tray; `MainWindow::new` installs that close handler.
     and switches to Briefings. An open window switches at once. A hidden one
     switches the next time it is shown. After a login start, the window is
     created on the first open and switches then.
+  - **Minimized counts as hidden.** `MainWindow::take_briefing` also checks
+    Win32 `IsIconic` (`window::is_minimized`) and leaves the briefing waiting,
+    unseen, while the window is minimized. Restoring from the taskbar does not
+    go through `show_main`. Two hooks call `take_briefing` again instead:
+    `observe_window_activation`, and `observe_window_visibility`. GPUI on
+    Windows reports visibility as `IsWindowVisible && !IsIconic`, deferred
+    until after `WM_SIZE`. Windows can send `WM_ACTIVATE` while the window is
+    still iconic, and the visibility report then catches the end of the
+    restore. Tray Open on a minimized window restores it
+    (`show_window` uses `SW_RESTORE`) and takes the briefing through the
+    inbox as usual.
   - **Across restarts (Ruling 35).** Opening a briefing from the inbox
     (`MainWindow::take_briefing`) records its day as seen, through
     `Engine::mark_briefing_seen` on the runtime. The record is the store's

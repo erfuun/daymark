@@ -64,7 +64,8 @@ struct AppState {
     main_view: Option<Entity<MainWindow>>,
     /// The quick capture box, created hidden at startup.
     capture: Option<CaptureWindow>,
-    /// A new day's briefing waiting for the main window, and whether that window is on screen.
+    /// A new day's briefing waiting for the main window, and whether that window is shown (not
+    /// in the tray). `MainWindow` checks for minimized itself.
     inbox: Entity<BriefingInbox>,
     /// Wakes the board poll loop early (after a settings save).
     wake_board: Arc<tokio::sync::Notify>,
