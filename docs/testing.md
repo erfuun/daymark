@@ -106,8 +106,40 @@ gpui-component's `Root`, as in the app.
   kept and the box stays open; a failed add (an engine already rolled over to
   `Date::MAX`, so Tomorrow cannot exist) stays open with the text, the day and
   "Not added: ...", and a failure after a click-away shows the box again.
+- `board`: built with `test_support::setup_with_github` (the engine on a
+  `FakeGitHub`). The tests cover:
+  - Rows. A board with 2 waiting items, 1 PR with failing CI and 1 watched
+    workflow draws 2/1/1 rows, and the PR's CI chip is `✗`. Clicking a row
+    opens its URL (`cx.opened_url()`), and a `file:` URL is not opened.
+  - Section errors. Your PRs failing with `SsoRequired` shows the error in
+    place of its rows, while Waiting on you still has rows. With nothing
+    watched, Deploys says "Add repos to watch in Settings".
+  - Offline. With a cached board and every call failing with `Network`,
+    the cached rows show before and during the refresh, Refresh is busy
+    while it runs, and the header keeps the cache's age ("Updated 10 min
+    ago").
+  - Rate limits. A rate limit that resets later shows "Rate limited — next
+    refresh 09:10", disables Refresh and makes no GitHub call; the view's
+    own GPUI timer re-renders it, and once the clock passes the reset
+    Refresh works again. A reset time already in the past (an all-failed
+    refresh keeps it) leaves Refresh enabled.
+  - Setup screen. With `Problems::github` set to `NotLoggedIn` it shows
+    "gh auth login"; `GhMissing` shows "winget install GitHub.cli".
+  - Try again, driven by real clicks on the button, with the tokio context
+    entered so octocrab can build. The connector calls `GitHubClient::new`
+    with a fake `gh` runner (`test_support::FakeRunner`; the URL is never
+    contacted) and hands out the `FakeGitHub`. The first try fails with
+    `GhMissing`, which replaces the old error. The second connects: the
+    engine has GitHub, the problem clears, the board shows and has
+    refreshed.
+  - Tooltip and badge. A pure test checks the tray tooltip and badge counts:
+    a failed section counts 0; there is no board yet, or GitHub is not
+    connected.
+- `main_window`: the Board entry's badge shows the waiting count after a
+  refresh and disappears when that section then fails.
 - `runtime`: `wait_or_wake` sleeps the full wait, or ends early (and at once
-  for a notification sent before it starts).
+  for a notification sent before it starts). `run_blocking` returns the
+  value, times out, or reports a panic.
 
 The icon generator has its own test: `cargo test -p xtask` checks that the
 background of the brand mark becomes transparent and the sun stays opaque.
@@ -200,8 +232,44 @@ test tasks afterwards (Drop them).
     saving a new poll interval refreshes the board at once and the log's "next
     board refresh in N s" shows the new interval. (release build) Turning Start with Windows off removes the Run
     value; a debug build says it leaves the Run entry alone.
-13. Log out of `gh` (`gh auth logout`) and launch: Board and Settings show
-    "GitHub is not connected". Log back in afterwards.
+13. Log out of `gh` (`gh auth logout`) and launch: Board shows "Sign in to
+    GitHub" with "Run: gh auth login", and Settings shows "GitHub is not
+    connected". Log back in, choose Try again: the board appears without a
+    restart. See the Board checklist for the rest.
+
+### Board checklist
+
+Run `cargo run -p daymark-app` with a working `gh` login. The board only reads
+from GitHub.
+
+1. Board shows Waiting on you, Your PRs and Deploys. Compare the counts with
+   `gh search prs --review-requested=@me --state=open --limit 200` and
+   `gh search prs --author=@me --state=open --limit 200`. Waiting on you
+   counts direct review requests (`user-review-requested:@me`) plus open
+   issues and PRs assigned to you, so it can differ from the first command:
+   - the `gh` command also counts requests made to your teams;
+   - assigned items are in Waiting on you but not in that command.
+2. Click a row: the default browser opens that PR, issue or run.
+3. The header says "Updated just now" after a refresh, and the age goes up
+   while the window stays open. Click Refresh: the button spins, the rows
+   stay on screen, and the age resets.
+4. The tray tooltip says `Daymark — N waiting · M failing`, matching the
+   board. The sidebar's Board entry shows N (nothing when N is 0).
+5. Disconnect the network and click Refresh: the rows and their age stay, and
+   the tooltip keeps the same counts. Reconnect.
+6. Add a watched repo in Settings (`owner/name@main: deploy.yml`, with a real
+   repository and workflow file) and save: Deploys shows its latest run with
+   ✓ / ✗ / ● running and its branch. Remove it again: Deploys says "Add repos
+   to watch in Settings".
+7. Rename `gh.exe` out of `PATH` (or run in a shell without it) and launch:
+   Board says "Install GitHub CLI: winget install GitHub.cli". The tray
+   tooltip says "Daymark — 0 waiting · 0 failing", and the log does not
+   repeat a board warning every poll interval. Put `gh` back and choose Try
+   again: the button spins, the board appears, and the tooltip shows counts
+   again.
+8. Rate limit (hard to cause by hand; the headless tests cover it): the
+   header says "Rate limited — next refresh HH:MM", Refresh stays off until
+   then, and after that time it works again without a restart.
 
 ### Quick capture checklist
 

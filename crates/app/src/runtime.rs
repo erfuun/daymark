@@ -90,6 +90,34 @@ impl Rt {
             Inner::Inline => Box::pin(async move { Ok(f.await) }),
         }
     }
+
+    /// Runs blocking `f` (such as a child process) on the runtime's blocking pool, and gives
+    /// up waiting after `timeout`: the future then resolves to `Ok(None)` while `f` finishes in
+    /// the background. `Rt::inline` calls `f` where the future is awaited and ignores the
+    /// timeout.
+    pub fn run_blocking<T, F>(&self, timeout: Duration, f: F) -> RtFuture<Option<T>>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        match &self.0 {
+            Inner::Tokio(_) => {
+                let done = self.run(async move {
+                    tokio::time::timeout(timeout, tokio::task::spawn_blocking(f)).await
+                });
+                Box::pin(async move {
+                    match done.await? {
+                        Ok(Ok(value)) => Ok(Some(value)),
+                        // `f` panicked.
+                        Ok(Err(_)) => Err(TaskFailed),
+                        Err(_elapsed) => Ok(None),
+                    }
+                })
+            }
+            #[cfg(test)]
+            Inner::Inline => Box::pin(async move { Ok(Some(f())) }),
+        }
+    }
 }
 
 /// Sleeps for `wait`, or until `wake` is notified, whichever comes first. Returns whether it
@@ -163,6 +191,28 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(other.block_on(fut), Ok(42));
+    }
+
+    #[test]
+    fn run_blocking_answers_or_times_out() {
+        let rt = Rt::start().unwrap();
+        let other = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let quick = rt.run_blocking(Duration::from_secs(5), || 6 * 7);
+        assert_eq!(other.block_on(quick), Ok(Some(42)));
+        let slow = rt.run_blocking(Duration::from_millis(20), || {
+            std::thread::sleep(Duration::from_millis(500));
+            1
+        });
+        assert_eq!(other.block_on(slow), Ok(None));
+        let boom = rt.run_blocking(Duration::from_secs(5), || {
+            if std::hint::black_box(true) {
+                panic!("boom (expected by this test)");
+            }
+            1
+        });
+        assert_eq!(other.block_on(boom), Err(TaskFailed));
     }
 
     #[test]

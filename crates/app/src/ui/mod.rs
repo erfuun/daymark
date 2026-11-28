@@ -1,10 +1,12 @@
-//! The main window's views (the sidebar, Today with Done today, Upcoming and Settings) and the
-//! quick capture box.
+//! The main window's views (the sidebar, Today with Done today, Upcoming, the GitHub board and
+//! Settings) and the quick capture box.
 //!
 //! Views never touch the engine on the UI thread. Every read and write goes through
 //! [`Rt::run`]; the views re-read their data after each change and after each day tick.
 
+mod board;
 mod capture;
+mod gh_setup;
 mod main_window;
 mod settings_view;
 mod task_row;
@@ -18,20 +20,26 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 
-use daymark_core::Settings;
+use daymark_core::{Clock, Settings};
+use daymark_github::{GhError, GitHubSource};
 use gpui::{rgb, App, Entity, Hsla, Window};
 use gpui_component::theme::Theme;
 
 use crate::engine::Engine;
 use crate::runtime::Rt;
 
+pub use board::{tray_tooltip, BoardModel};
 pub use capture::{CaptureWindow, TaskAdded};
-// `Section` is for callers outside `ui` (the tray and the board, Tasks 14-15).
-#[allow(unused_imports)]
-pub use main_window::{MainWindow, Section};
+pub use gh_setup::connect_github;
+pub use main_window::MainWindow;
 
 /// A future the UI awaits on its own (foreground) executor.
 pub type UiFuture<T> = Pin<Box<dyn Future<Output = T> + 'static>>;
+
+/// Connects to GitHub: token discovery through `gh`, then the client. Blocking (it runs `gh`),
+/// so only ever called through [`connect_github`]. Tests pass one over a fake runner.
+pub type GhConnector =
+    Arc<dyn Fn() -> Result<Arc<dyn GitHubSource>, GhError> + Send + Sync + 'static>;
 
 /// OS integrations the Settings view applies. The app implements them with the shell thread
 /// and the registry; tests use a fake.
@@ -59,8 +67,16 @@ pub struct UiDeps {
     /// Startup problems the user should see. Shared, so a problem found after the window opened
     /// (GitHub discovery takes a while) still shows up.
     pub problems: Entity<Problems>,
-    /// Wakes the board poll loop early, after a settings change it should pick up.
+    /// Wakes the board poll loop early, after a settings change it should pick up, or once
+    /// GitHub connects.
     pub wake_board: Arc<tokio::sync::Notify>,
+    /// The clock the engine uses, for "Updated 3 min ago" and the rate-limit time.
+    pub clock: Arc<dyn Clock>,
+    /// The board snapshot on screen, shared by the Board view, the sidebar badge and the tray
+    /// tooltip.
+    pub board: Entity<BoardModel>,
+    /// How "Try again" on the GitHub setup screen connects.
+    pub connect_gh: GhConnector,
 }
 
 /// Problems found at startup (or later) that the user should know about.
@@ -70,10 +86,18 @@ pub struct Problems {
     pub settings: Option<String>,
     /// Why the configured hotkey is not active. Cleared when a new hotkey registers.
     pub hotkey: Option<String>,
-    /// Why GitHub is not connected.
-    pub github: Option<String>,
+    /// Why GitHub is not connected. Set when token discovery failed; cleared once "Try again"
+    /// connects. While it is set the Board shows the setup screen.
+    pub github: Option<GhError>,
     /// Why the log file could not be opened.
     pub logging: Option<String>,
+}
+
+/// Whether `link` is safe to hand to the shell: only web links, never a path or a program.
+pub(crate) fn is_web_link(link: &str) -> bool {
+    let lower = link.to_ascii_lowercase();
+    (lower.starts_with("https://") || lower.starts_with("http://"))
+        && !link.contains(char::is_whitespace)
 }
 
 /// The brand accent, used for primary actions and highlights in both themes.
@@ -123,4 +147,18 @@ pub fn apply_theme(window: &mut Window, cx: &mut App) {
             theme.popover = rgb(DARK_RAISED).into();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_web_link;
+
+    #[test]
+    fn only_web_links_open() {
+        assert!(is_web_link("https://github.com/acme/api/pull/1"));
+        assert!(is_web_link("HTTP://example.test"));
+        assert!(!is_web_link("C:\\Windows\\System32\\calc.exe"));
+        assert!(!is_web_link("file:///C:/x"));
+        assert!(!is_web_link("https://a b"));
+    }
 }

@@ -170,8 +170,10 @@ connected) go into a shared `Problems` entity that the main window shows. A fail
 exits. Once the UI is up, a GPUI task builds `GitHubClient` on the runtime's
 blocking pool (giving up after 20 s); on failure the `GhError` is kept for
 the setup screen and the app runs without GitHub. Only then do the timers start: `Engine::tick` at once
-and every 60 s, and `refresh_board` at once and then again after
-`next_refresh_in(&snapshot)`. Starting the tick after discovery means a
+and every 60 s, and the board refresh (`BoardModel::refresh`, which calls
+`refresh_board`) at once and then again after `next_refresh_in(&snapshot)`.
+While GitHub is not connected the board loop waits for "Try again" instead.
+Starting the tick after discovery means a
 briefing built at startup can include merged PRs.
 
 In release builds, startup also calls `set_autostart(settings.autostart)`. It
@@ -261,8 +263,8 @@ up to 24 px and `tray-32.png` above.
 `crates/app/src/ui/` holds the views. `MainWindow` is the window's root view
 (inside gpui-component's `Root`): a sidebar with Today, Upcoming, Board,
 Briefings and Settings, and the chosen section beside it
-(`MainWindow::show_section(Section)`). Board and Briefings are placeholders
-until their views exist; Board also shows the GitHub error, if any.
+(`MainWindow::show_section(Section)`). Briefings is a placeholder until its
+view exists.
 
 - **No engine calls on the UI thread.** Every read and write goes through
   `Rt::run`. `TasksView` runs each change as "mutate, then read a fresh
@@ -321,6 +323,51 @@ until their views exist; Board also shows the GitHub error, if any.
   hotkey is unconfirmed (the old or the new one may be active) until a later
   save or a restart settles it. Hotkey and autostart go through a
   `SystemHooks` trait, so tests use a fake.
+- **Board** (`board.rs`). `BoardModel` is a GPUI entity, created at startup
+  and held in `AppState` and `UiDeps`. It holds the snapshot on screen,
+  starting with the cache (`Engine::cached_board`) so the board shows before
+  the first refresh.
+  - **Refresh.** Every refresh goes through `BoardModel::refresh`: the poll
+    loop's, the Refresh button's and "Try again"'s. It runs
+    `Engine::refresh_board` on the runtime, and the oneshot it returns gets
+    the snapshot now on screen. A refresh asked for while one runs joins it
+    instead of calling GitHub again. A store failure leaves the old snapshot
+    up with an error line. GitHub failures come back per section, and an
+    all-failed refresh returns the cache.
+  - **The view.** `BoardView` draws Waiting on you, Your PRs and Deploys. A
+    section that failed shows its message instead of rows. The header shows
+    "Updated N min ago" from `fetched_at`.
+  - **Rate limits.** "Rate limited — next refresh HH:MM" shows only while
+    `rate_limited_until` is still in the future. An all-failed refresh can
+    hand back a reset time already past, and that does not count. Refresh is
+    off while a refresh runs or a limit is in force. A 30 s GPUI timer
+    re-renders the view, so the age moves on and Refresh comes back when the
+    limit ends. HH:MM is in the engine clock's time zone.
+  - **Opening rows.** Rows open their URL with `cx.open_url`, but only
+    `http`/`https` URLs (`ui::is_web_link`, shared with Today's links).
+  - **Tooltip and badge.** The tray tooltip (`Daymark — N waiting · M
+    failing`, set through `ShellHandle::set_tooltip` by an observer in
+    `main.rs`) and the sidebar badge (N) are pure functions of the model's
+    snapshot, so they always match the board on screen. N counts Waiting on
+    you and M counts own PRs with failing CI. A failed section counts 0.
+    While GitHub is not connected, the setup screen shows no section, so the
+    tooltip counts 0 and 0 and there is no badge.
+- **GitHub setup** (`gh_setup.rs`). While `Problems::github` (a `GhError`)
+  is set, Board shows the setup screen instead of the board.
+  - **What it says.** For `GhMissing`: "Install GitHub CLI: winget install
+    GitHub.cli". For `NotLoggedIn`: "Run: gh auth login". For any other
+    error: the error itself.
+  - **Try again.** It runs `connect_github`, the function startup uses too:
+    the `UiDeps::connect_gh` connector on the blocking pool
+    (`Rt::run_blocking`, 20 s limit). While it runs the button is disabled
+    and shows a spinner.
+  - **On success.** `Engine::set_github` runs on the runtime, the problem
+    clears, the board refreshes, and `wake_board` resumes the poll loop.
+  - **On failure.** The new error replaces the old one.
+- **Poll loop while disconnected.** While the engine has no GitHub source,
+  the poll loop in `main.rs` does not call `refresh_board` and logs nothing.
+  It waits on `wake_board`. A settings save also wakes it; it finds GitHub
+  still missing and waits again.
 - **Theme.** `apply_theme` follows the Windows light/dark setting
   (`Theme::sync_system_appearance`) and re-runs on every appearance change.
   The brand accent `#FE8604` is the primary colour (buttons, switches, focus

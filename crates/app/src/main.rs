@@ -17,13 +17,14 @@ mod single_instance;
 mod ui;
 mod window;
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use daymark_core::{Settings, SystemClock};
-use daymark_github::{GhError, GitHubClient, GitHubSource, SystemRunner};
-use daymark_store::{Store, StoreError};
+use daymark_core::{Clock, Settings, SystemClock};
+use daymark_github::{GitHubClient, GitHubSource, SystemRunner};
+use daymark_store::Store;
 use gpui::{
     div, prelude::*, px, size, App, AsyncApp, Bounds, Entity, Global, QuitMode, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
@@ -35,19 +36,24 @@ use crate::paths::AppPaths;
 use crate::runtime::{wait_or_wake, Rt};
 use crate::settings_file::{load_settings, LoadedSettings};
 use crate::shell::{spawn_shell, ShellEvent, ShellHandle};
-use crate::ui::{CaptureWindow, MainWindow, Problems, SystemHooks, TaskAdded, UiDeps, UiFuture};
+use crate::ui::{
+    connect_github, tray_tooltip, BoardModel, CaptureWindow, GhConnector, MainWindow, Problems,
+    SystemHooks, TaskAdded, UiDeps, UiFuture,
+};
 use crate::window::{hide_window, show_window};
 
 const APP_TITLE: &str = "Daymark Desktop";
 /// How often the engine checks for a new app day.
 const TICK_EVERY: Duration = Duration::from_secs(60);
-/// Longest wait for `gh auth token` at startup before running without GitHub.
-const GH_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// App-wide state, held as a GPUI global.
 struct AppState {
     engine: Arc<Engine>,
     rt: Rt,
+    /// The engine's clock.
+    clock: Arc<dyn Clock>,
+    /// The board snapshot on screen (Board view, sidebar badge, tray tooltip).
+    board: Entity<BoardModel>,
     /// The settings in effect, shared with the engine.
     settings: Arc<RwLock<Settings>>,
     paths: AppPaths,
@@ -113,13 +119,9 @@ fn main() {
     #[cfg_attr(debug_assertions, allow(unused_variables))]
     let autostart = settings.autostart;
     let settings = Arc::new(RwLock::new(settings));
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     // GitHub is connected once token discovery finishes on the runtime (see `start_engine`).
-    let engine = Arc::new(Engine::new(
-        store,
-        None,
-        Arc::new(SystemClock),
-        settings.clone(),
-    ));
+    let engine = Arc::new(Engine::new(store, None, clock.clone(), settings.clone()));
 
     let (tx, rx) = async_channel::unbounded();
     let show_tx = tx.clone();
@@ -152,9 +154,16 @@ fn main() {
         .run(move |cx| {
             gpui_component::init(cx);
             let problems = cx.new(|_| problems);
+            // Loads the cached board at once, so it shows before the first refresh.
+            let board = {
+                let (engine, rt) = (engine.clone(), rt.clone());
+                cx.new(|cx| BoardModel::new(engine, rt, cx))
+            };
             cx.set_global(AppState {
                 engine,
                 rt,
+                clock,
+                board,
                 settings,
                 paths,
                 problems,
@@ -173,6 +182,7 @@ fn main() {
             // window, so that window is not held back by it.
             open_capture(cx);
             listen_to_shell(cx, rx);
+            follow_board_in_tray(cx);
             start_engine(cx);
         });
     tracing::info!("Daymark Desktop stopped");
@@ -202,47 +212,70 @@ fn quit(cx: &mut App) {
     cx.quit();
 }
 
+/// Keeps the tray tooltip on the board's counts: after every refresh (including cached and
+/// failed ones) and whenever GitHub connects or disconnects.
+fn follow_board_in_tray(cx: &mut App) {
+    let (board, problems) = {
+        let state = cx.global::<AppState>();
+        (state.board.clone(), state.problems.clone())
+    };
+    let last = Rc::new(RefCell::new(String::new()));
+    let update = move |cx: &mut App| {
+        let state = cx.global::<AppState>();
+        let connected = state.problems.read(cx).github.is_none();
+        let text = tray_tooltip(connected, state.board.read(cx).snapshot());
+        if *last.borrow() == text {
+            return;
+        }
+        tracing::info!("tray tooltip: {text}");
+        if let Some(shell) = &state.shell {
+            shell.set_tooltip(text.clone());
+        }
+        *last.borrow_mut() = text;
+    };
+    let on_problems = update.clone();
+    cx.observe(&board, move |_, cx| update(cx)).detach();
+    cx.observe(&problems, move |_, cx| on_problems(cx)).detach();
+}
+
+/// How the app connects to GitHub: `gh auth token`, then the client.
+fn system_connector() -> GhConnector {
+    Arc::new(|| {
+        GitHubClient::new(Arc::new(SystemRunner), None)
+            .map(|client| Arc::new(client) as Arc<dyn GitHubSource>)
+    })
+}
+
 /// Connects GitHub off the UI thread, then runs the day tick and the board poller.
 fn start_engine(cx: &mut App) {
-    let (engine, rt, settings, wake_board) = {
+    let (engine, rt, settings, wake_board, board) = {
         let state = cx.global::<AppState>();
         (
             state.engine.clone(),
             state.rt.clone(),
             state.settings.clone(),
             state.wake_board.clone(),
+            state.board.clone(),
         )
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
-        // `GitHubClient::new` runs `gh` synchronously: keep it on the blocking pool, and give
-        // up waiting after a while so a hung `gh` cannot hold back the day tick.
-        // The engine's locks are only taken on the runtime, never on this (UI) thread.
-        let connect_engine = engine.clone();
-        let connected = rt
-            .run(async move {
-                let discover =
-                    tokio::task::spawn_blocking(|| GitHubClient::new(Arc::new(SystemRunner), None));
-                let client = match tokio::time::timeout(GH_DISCOVERY_TIMEOUT, discover).await {
-                    Ok(Ok(result)) => result,
-                    Ok(Err(e)) => Err(GhError::Network(format!("token discovery failed: {e}"))),
-                    Err(_) => Err(GhError::Network(format!(
-                        "gh did not answer within {} s",
-                        GH_DISCOVERY_TIMEOUT.as_secs()
-                    ))),
-                }?;
-                connect_engine.set_github(Some(Arc::new(client) as Arc<dyn GitHubSource>));
-                Ok(())
-            })
-            .await
-            .unwrap_or_else(|e| Err(GhError::Network(e.to_string())));
-        match connected {
-            Ok(()) => tracing::info!("GitHub connected"),
+        // `gh` runs on the blocking pool, with a time limit, so a hung `gh` cannot hold back
+        // the day tick. The engine's locks are only taken on the runtime, never on this (UI)
+        // thread.
+        match connect_github(rt.clone(), system_connector()).await {
+            Ok(source) => {
+                let e = engine.clone();
+                match rt.run(async move { e.set_github(Some(source)) }).await {
+                    Ok(()) => tracing::info!("GitHub connected"),
+                    Err(e) => tracing::error!("GitHub connect: {e}"),
+                }
+            }
             Err(e) => {
                 tracing::warn!("GitHub not connected: {e}");
                 cx.update(|cx| {
                     let problems = cx.global::<AppState>().problems.clone();
                     problems.update(cx, |p, cx| {
-                        p.github = Some(e.to_string());
+                        p.github = Some(e);
                         cx.notify();
                     });
                 });
@@ -271,26 +304,43 @@ fn start_engine(cx: &mut App) {
 
         loop {
             let e = engine.clone();
-            let refreshed = rt
-                .run(async move {
-                    let snapshot = e.refresh_board().await?;
-                    Ok::<_, StoreError>((e.next_refresh_in(&snapshot), e.backoff_left(&snapshot)))
-                })
-                .await;
+            let connected = rt
+                .run(async move { e.github().is_some() })
+                .await
+                .unwrap_or(false);
+            if !connected {
+                // Paused until "Try again" on the Board connects and wakes this. A settings save
+                // wakes it too; it then finds GitHub still missing and waits again, quietly.
+                let wake = wake_board.clone();
+                let _ = rt.run(async move { wake.notified().await }).await;
+                continue;
+            }
+            // Through the shared model, so the view, the badge and the tooltip see the result.
+            // A refresh already running (the Refresh button, "Try again") is shared, not repeated.
+            let pending = cx.update(|cx| board.update(cx, |m, cx| m.refresh(cx)));
+            let refreshed = pending
+                .await
+                .unwrap_or_else(|_| Err("the board refresh was dropped".to_string()));
             let mut hold_until = None;
             let wait = match refreshed {
-                Ok(Ok((wait, hold))) => {
-                    hold_until = Some(Instant::now() + hold);
-                    Some(wait)
+                Ok(snapshot) => {
+                    let e = engine.clone();
+                    let timing = rt
+                        .run(async move { (e.next_refresh_in(&snapshot), e.backoff_left(&snapshot)) })
+                        .await;
+                    match timing {
+                        Ok((wait, hold)) => {
+                            hold_until = Some(Instant::now() + hold);
+                            Some(wait)
+                        }
+                        Err(e) => {
+                            tracing::error!("board refresh timing: {e}");
+                            None
+                        }
+                    }
                 }
-                Ok(Err(e)) => {
-                    tracing::warn!("board refresh failed: {e}");
-                    None
-                }
-                Err(e) => {
-                    tracing::error!("board refresh: {e}");
-                    None
-                }
+                // The model has logged it.
+                Err(_) => None,
             };
             // After a failure, wait one poll interval and try again.
             let wait = wait.unwrap_or_else(|| {
@@ -415,6 +465,9 @@ fn ui_deps(cx: &App) -> UiDeps {
         }),
         problems: state.problems.clone(),
         wake_board: state.wake_board.clone(),
+        clock: state.clock.clone(),
+        board: state.board.clone(),
+        connect_gh: system_connector(),
     }
 }
 

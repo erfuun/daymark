@@ -1,18 +1,22 @@
-//! Shared harness for the views' `#[gpui::test]`s: an engine without GitHub over a temp store
-//! and a `FakeClock`, an inline runtime, fake hotkey and autostart hooks, and a test window
-//! wrapped in `Root` as in the app.
+//! Shared harness for the views' `#[gpui::test]`s: an engine (without GitHub, or over a
+//! `FakeGitHub`) on a temp store and a `FakeClock`, an inline runtime, fake hotkey and autostart
+//! hooks, a fake `gh` runner, and a test window wrapped in `Root` as in the app.
 
 use std::cell::RefCell;
+use std::io;
 use std::path::PathBuf;
+use std::process::Output;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use daymark_core::FakeClock;
+use daymark_github::{CommandRunner, FakeGitHub, GitHubSource};
 use gpui::{prelude::*, Entity, Pixels, Point, TestAppContext, VisualTestContext, Window};
 use gpui_component::Root;
 
-use super::{Problems, SystemHooks, UiDeps, UiFuture};
-use crate::engine::testutil::{harness_no_github, Harness, DAY1};
+use super::{BoardModel, GhConnector, Problems, SystemHooks, UiDeps, UiFuture};
+use crate::engine::testutil::{harness, harness_no_github, Harness, DAY1};
 use crate::runtime::Rt;
 
 /// Records hotkey and autostart calls and answers with preset results.
@@ -47,36 +51,109 @@ pub struct Setup {
     pub deps: UiDeps,
     pub clock: Arc<FakeClock>,
     pub hooks: Rc<FakeHooks>,
+    /// The fake GitHub. The engine uses it only when built with [`setup_with_github`]; the
+    /// default connector hands it out.
+    pub gh: Arc<FakeGitHub>,
     /// Keeps the temp store alive for the test.
     pub _dir: tempfile::TempDir,
 }
 
-/// Builds the harness. `settings_path` defaults to a `settings.toml` in the temp dir.
+/// Builds the harness with no GitHub connected. `settings_path` defaults to a `settings.toml`
+/// in the temp dir.
 pub fn setup(cx: &mut TestAppContext, settings_path: Option<PathBuf>) -> Setup {
+    build(cx, harness_no_github(DAY1), settings_path)
+}
+
+/// Builds the harness with the engine on a `FakeGitHub`.
+pub fn setup_with_github(cx: &mut TestAppContext) -> Setup {
+    build(cx, harness(DAY1), None)
+}
+
+fn build(cx: &mut TestAppContext, h: Harness, settings_path: Option<PathBuf>) -> Setup {
     cx.update(gpui_component::init);
     let Harness {
         engine,
         clock,
+        gh,
         settings,
         _dir: dir,
-        ..
-    } = harness_no_github(DAY1);
+    } = h;
+    let engine = Arc::new(engine);
+    let rt = Rt::inline();
     let hooks = Rc::new(FakeHooks::default());
     let problems = cx.update(|cx| cx.new(|_| Problems::default()));
+    let board = {
+        let (engine, rt) = (engine.clone(), rt.clone());
+        cx.update(|cx| cx.new(|cx| BoardModel::new(engine, rt, cx)))
+    };
+    let fake = gh.clone();
+    let connect_gh: GhConnector = Arc::new(move || Ok(fake.clone() as Arc<dyn GitHubSource>));
     let deps = UiDeps {
-        engine: Arc::new(engine),
-        rt: Rt::inline(),
+        engine,
+        rt,
         settings,
         settings_path: settings_path.unwrap_or_else(|| dir.path().join("settings.toml")),
         hooks: hooks.clone(),
         problems,
         wake_board: Arc::new(tokio::sync::Notify::new()),
+        clock: clock.clone(),
+        board,
+        connect_gh,
     };
     Setup {
         deps,
         clock,
         hooks,
+        gh,
         _dir: dir,
+    }
+}
+
+/// A `gh` stand-in that replays outcomes in order (the last one repeats): `Ok((exit code,
+/// stdout))`, or `Err(kind)` for a failure to start the program.
+pub struct FakeRunner {
+    outcomes: Vec<Result<(i32, String), io::ErrorKind>>,
+    calls: AtomicUsize,
+}
+
+impl FakeRunner {
+    pub fn seq(outcomes: Vec<Result<(i32, String), io::ErrorKind>>) -> Arc<FakeRunner> {
+        assert!(!outcomes.is_empty());
+        Arc::new(FakeRunner {
+            outcomes,
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+fn exit_status(code: i32) -> std::process::ExitStatus {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(code as u32)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(code << 8)
+    }
+}
+
+impl CommandRunner for FakeRunner {
+    fn run(&self, _program: &str, _args: &[&str]) -> io::Result<Output> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        match &self.outcomes[n.min(self.outcomes.len() - 1)] {
+            Err(kind) => Err(io::Error::from(*kind)),
+            Ok((code, stdout)) => Ok(Output {
+                status: exit_status(*code),
+                stdout: stdout.clone().into_bytes(),
+                stderr: Vec::new(),
+            }),
+        }
     }
 }
 

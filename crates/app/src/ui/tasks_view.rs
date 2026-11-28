@@ -17,7 +17,7 @@ use gpui_component::{h_flex, v_flex, ActiveTheme as _};
 use jiff::{civil::Date, ToSpan};
 
 use super::task_row::{day_label, Details, DraggedTask, TaskRow};
-use super::UiDeps;
+use super::{is_web_link, UiDeps};
 use crate::engine::{Engine, EngineError};
 
 /// How many days Upcoming shows.
@@ -564,13 +564,6 @@ fn heading(title: &'static str, subtitle: String) -> impl IntoElement {
         .child(div().text_sm().opacity(0.7).child(subtitle))
 }
 
-/// Whether `link` is safe to hand to the shell: only web links, never a path or a program.
-fn is_web_link(link: &str) -> bool {
-    let lower = link.to_ascii_lowercase();
-    (lower.starts_with("https://") || lower.starts_with("http://"))
-        && !link.contains(char::is_whitespace)
-}
-
 impl Render for TasksView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let danger = cx.theme().danger;
@@ -959,14 +952,5 @@ mod tests {
             cx.debug_bounds("row-Carried").is_none(),
             "Today rows are not drawn"
         );
-    }
-
-    #[test]
-    fn only_web_links_open() {
-        assert!(is_web_link("https://github.com/acme/api/pull/1"));
-        assert!(is_web_link("HTTP://example.test"));
-        assert!(!is_web_link("C:\\Windows\\System32\\calc.exe"));
-        assert!(!is_web_link("file:///C:/x"));
-        assert!(!is_web_link("https://a b"));
     }
 }

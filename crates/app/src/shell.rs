@@ -86,8 +86,6 @@ impl ShellHandle {
     }
 
     /// Sets the tray tooltip. A note is appended while no hotkey is active.
-    // First caller: the board's tooltip counts (Task 14).
-    #[allow(dead_code)]
     pub fn set_tooltip(&self, text: String) {
         self.send(Command::SetTooltip(text));
     }

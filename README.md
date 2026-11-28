@@ -11,9 +11,19 @@ GitHub board. This README is a skeleton; later tasks fill in each section.
 
 To be written.
 
-## First run
+## First run (gh login)
 
-To be written. Daymark reuses the GitHub CLI login (`gh auth login`).
+Daymark reads GitHub through the GitHub CLI's login. It never asks for a
+token: it asks `gh auth token` for one at startup and keeps it in memory only.
+Nothing is ever written to GitHub.
+
+1. Install the GitHub CLI: `winget install GitHub.cli`.
+2. Sign in to GitHub.com: `gh auth login`.
+3. Start Daymark and open **Board**.
+
+If `gh` is missing or not signed in, the Board says what to run instead of
+showing the board. Run it in a terminal, then choose **Try again**. You do not
+need to restart Daymark.
 
 ## Daily use
 
@@ -53,6 +63,50 @@ small box opens on top of everything, ready for typing.
 
 To change the hotkey, open Settings, type a new combo in **Quick-capture hotkey** (for
 example `Ctrl+Alt+Shift+F12`) and save. It works at once.
+
+### GitHub board
+
+- **Waiting on you**: open pull requests that ask for your review, and open
+  issues and pull requests assigned to you.
+- **Your PRs**: your open pull requests. Each row shows its CI state (✓
+  passing, ✗ failing, ● running, – no checks), its review state, and Draft
+  or Conflicts when they apply.
+- **Deploys**: the latest run of each watched workflow (see below).
+
+Click a row to open it on GitHub. The header says when the board was last
+updated. **Refresh** updates it now, and the board also refreshes on its own
+every poll interval (3 minutes by default, set in Settings).
+
+- **Offline:** the last board stays on screen with its age.
+- **A section fails** (for example, an organisation needs SSO): its error
+  shows in place of its rows, and the other sections still show.
+- **Rate limited:** the header says `Rate limited — next refresh HH:MM`, and
+  Refresh stays off until then.
+
+The tray tooltip reads `Daymark — N waiting · M failing`:
+- N is the count in Waiting on you.
+- M is the number of your PRs whose CI is failing.
+- A section that failed counts as 0.
+
+The sidebar's Board entry shows N.
+
+### Watching deploy workflows
+
+List each repository and the workflow files to watch. In Settings, put one
+per line, as `owner/name@main: deploy.yml`. In `settings.toml`, it looks like
+this:
+
+```toml
+[[watched]]
+repo = "owner/name"
+workflows = ["deploy.yml"]
+branch = "main"
+```
+
+`workflows` are workflow file names from `.github/workflows/`. `branch` is
+optional; leave it out to see runs on every branch. With nothing watched,
+Deploys says "Add repos to watch in Settings". Saving the list in Settings
+refreshes the board straight away.
 
 ## Hotkeys
 

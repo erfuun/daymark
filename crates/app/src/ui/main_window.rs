@@ -1,10 +1,11 @@
 //! The main window: a sidebar (Today, Upcoming, Board, Briefings, Settings) and the section on
-//! the right. Board and Briefings are placeholders until their views exist.
+//! the right. Briefings is a placeholder until its view exists.
 
 use gpui::{div, prelude::*, px, Context, Entity, SharedString, Subscription, Window};
 use gpui_component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
 use gpui_component::{h_flex, v_flex, ActiveTheme as _};
 
+use super::board::{board_badge, BoardView};
 use super::settings_view::{SettingsSaved, SettingsView};
 use super::tasks_view::{TasksMode, TasksView};
 use super::{apply_theme, UiDeps};
@@ -16,7 +17,7 @@ pub enum Section {
     Today,
     /// The next 7 days.
     Upcoming,
-    /// The GitHub board (placeholder).
+    /// The GitHub board, or the GitHub setup screen while not connected.
     Board,
     /// Past morning briefings (placeholder).
     Briefings,
@@ -49,6 +50,7 @@ pub struct MainWindow {
     deps: UiDeps,
     section: Section,
     tasks: Entity<TasksView>,
+    board: Entity<BoardView>,
     settings: Entity<SettingsView>,
     _subscriptions: Vec<Subscription>,
 }
@@ -59,9 +61,15 @@ impl MainWindow {
         apply_theme(window, cx);
         let appearance = window.observe_window_appearance(apply_theme);
         let problems = cx.observe(&deps.problems, |_, _, cx| cx.notify());
+        // The Board entry's badge follows the board on screen.
+        let board_changed = cx.observe(&deps.board, |_, _, cx| cx.notify());
         let tasks = {
             let deps = deps.clone();
             cx.new(|cx| TasksView::new(deps, window, cx))
+        };
+        let board = {
+            let deps = deps.clone();
+            cx.new(|cx| BoardView::new(deps, window, cx))
         };
         let settings = {
             let deps = deps.clone();
@@ -76,8 +84,9 @@ impl MainWindow {
             deps,
             section: Section::Today,
             tasks,
+            board,
             settings,
-            _subscriptions: vec![appearance, problems, saved],
+            _subscriptions: vec![appearance, problems, board_changed, saved],
         }
     }
 
@@ -104,6 +113,12 @@ impl MainWindow {
         self.tasks.update(cx, |v, cx| v.reload(cx));
     }
 
+    /// The number on the Board entry: items waiting on you, while GitHub is connected.
+    fn board_badge(&self, cx: &gpui::App) -> Option<usize> {
+        let connected = self.deps.problems.read(cx).github.is_none();
+        board_badge(connected, self.deps.board.read(cx).snapshot())
+    }
+
     fn placeholder(
         &self,
         title: &'static str,
@@ -111,7 +126,6 @@ impl MainWindow {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let github = self.deps.problems.read(cx).github.clone();
         v_flex()
             .p_6()
             .gap_3()
@@ -122,12 +136,6 @@ impl MainWindow {
                     .child(title),
             )
             .child(div().text_color(muted).child(body))
-            .children(github.map(|e| {
-                div().text_sm().text_color(cx.theme().danger).child(format!(
-                    "GitHub is not connected: {e}. Run `gh auth login` in a terminal, then \
-                     restart Daymark."
-                ))
-            }))
     }
 }
 
@@ -136,22 +144,34 @@ impl Render for MainWindow {
         let problems = self.deps.problems.read(cx);
         let attention =
             problems.settings.is_some() || problems.hotkey.is_some() || problems.logging.is_some();
+        let badge = self.board_badge(cx);
         let items = Section::ALL.map(|section| {
             let label: SharedString = if section == Section::Settings && attention {
                 "Settings  •".into()
             } else {
                 section.label().into()
             };
-            SidebarMenuItem::new(label)
+            let item = SidebarMenuItem::new(label)
                 .active(self.section == section)
-                .on_click(cx.listener(move |this, _, _, cx| this.show_section(section, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.show_section(section, cx)));
+            match badge {
+                Some(n) if section == Section::Board => item.suffix(move |_, cx| {
+                    div()
+                        .debug_selector(|| "board-badge".into())
+                        .px_1p5()
+                        .rounded_full()
+                        .text_xs()
+                        .bg(cx.theme().primary)
+                        .text_color(cx.theme().primary_foreground)
+                        .child(n.to_string())
+                }),
+                _ => item,
+            }
         });
         let content = match self.section {
             Section::Today | Section::Upcoming => self.tasks.clone().into_any_element(),
             Section::Settings => self.settings.clone().into_any_element(),
-            Section::Board => self
-                .placeholder("Board", "Your GitHub board arrives in a later version.", cx)
-                .into_any_element(),
+            Section::Board => self.board.clone().into_any_element(),
             Section::Briefings => self
                 .placeholder(
                     "Briefings",
@@ -191,6 +211,10 @@ impl MainWindow {
     pub fn settings_view(&self) -> Entity<SettingsView> {
         self.settings.clone()
     }
+
+    pub fn shown_board_badge(&self, cx: &gpui::App) -> Option<usize> {
+        self.board_badge(cx)
+    }
 }
 
 #[cfg(test)]
@@ -198,7 +222,43 @@ mod tests {
     use gpui::TestAppContext;
 
     use super::*;
-    use crate::ui::test_support::{open, setup};
+    use crate::ui::test_support::{draw, open, setup, setup_with_github};
+
+    #[gpui::test]
+    async fn board_badge_counts_waiting_items(cx: &mut TestAppContext) {
+        use daymark_core::github::{ItemKind, RepoRef, WaitReason, WorkItem};
+        use daymark_github::GhError;
+        let s = setup_with_github(cx);
+        let item = |n| WorkItem {
+            kind: ItemKind::PullRequest,
+            reason: WaitReason::ReviewRequested,
+            repo: RepoRef::parse("owner/name").unwrap(),
+            number: n,
+            title: format!("Waiting {n}"),
+            url: format!("https://github.com/owner/name/pull/{n}"),
+            author: "someone".into(),
+            updated_at: "2026-03-02T05:00:00Z".parse().unwrap(),
+        };
+        s.gh.set_waiting_on_me(Ok(vec![item(1), item(2)]));
+        let deps = s.deps.clone();
+        let (main, cx) = open(cx, move |window, cx| MainWindow::new(deps, window, cx));
+        cx.run_until_parked();
+        assert_eq!(main.read_with(cx, |m, cx| m.shown_board_badge(cx)), None);
+
+        s.deps.board.update(cx, |b, cx| drop(b.refresh(cx)));
+        cx.run_until_parked();
+        assert_eq!(main.read_with(cx, |m, cx| m.shown_board_badge(cx)), Some(2));
+        draw(cx);
+        assert!(cx.debug_bounds("board-badge").is_some());
+
+        // A failed section counts as nothing, not as the last good number.
+        s.gh.set_waiting_on_me(Err(GhError::Network("x".into())));
+        s.deps.board.update(cx, |b, cx| drop(b.refresh(cx)));
+        cx.run_until_parked();
+        assert_eq!(main.read_with(cx, |m, cx| m.shown_board_badge(cx)), None);
+        draw(cx);
+        assert!(cx.debug_bounds("board-badge").is_none());
+    }
 
     /// Ruling 27: a later day start must not send today back behind the last rollover.
     #[gpui::test]

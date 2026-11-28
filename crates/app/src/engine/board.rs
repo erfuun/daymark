@@ -33,7 +33,7 @@ impl Engine {
 
         let snapshot = match self.github() {
             None => {
-                let msg = "GitHub is not connected. Run `gh auth login` and restart Daymark.";
+                let msg = "GitHub is not connected. Run `gh auth login`, then choose Try again on the Board.";
                 BoardSnapshot {
                     waiting: Err(msg.to_string()),
                     my_prs: Err(msg.to_string()),
