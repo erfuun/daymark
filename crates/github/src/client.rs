@@ -37,13 +37,13 @@ struct Raw {
 
 impl Raw {
     fn reset_at(&self) -> Option<Timestamp> {
-        if let Some(r) = self.reset {
-            return Timestamp::from_second(r).ok();
+        // `retry-after` is the more specific signal (secondary limits, 429), so it wins.
+        if let Some(secs) = self.retry_after {
+            return Timestamp::now()
+                .checked_add(jiff::SignedDuration::from_secs(secs))
+                .ok();
         }
-        let secs = self.retry_after?;
-        Timestamp::now()
-            .checked_add(jiff::SignedDuration::from_secs(secs))
-            .ok()
+        Timestamp::from_second(self.reset?).ok()
     }
 
     fn message(&self) -> String {
@@ -66,6 +66,9 @@ impl Raw {
             429 => GhError::RateLimited {
                 reset_at: self.reset_at(),
             },
+            // GitHub reports rate limits as 403 as well as 429. Primary limit: remaining == 0.
+            // Secondary (abuse) limit: a `retry-after` header and/or a "secondary rate limit"
+            // message, usually with requests still remaining. Any other 403 stays an Api error.
             403 if self.remaining_zero
                 || self.retry_after.is_some()
                 || lower.contains("rate limit") =>

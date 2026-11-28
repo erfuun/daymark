@@ -201,7 +201,7 @@ async fn merged_since_filters_client_side() {
     graphql_mock(&server, "is:merged", json(fixture("search_merged.json"))).await;
     let c = client(&server, FakeRunner::ok("tok"));
 
-    let since = "2026-11-20T00:00:00Z".parse::<Timestamp>().unwrap();
+    let since = "2026-11-20T12:00:00Z".parse::<Timestamp>().unwrap();
     let merged = c.merged_by_me_since(since).await.unwrap();
     let numbers: Vec<u64> = merged.iter().map(|m| m.number).collect();
     assert_eq!(numbers, vec![31, 32]);
@@ -249,10 +249,8 @@ async fn workflow_runs_parsed() {
 async fn rate_limited_403() {
     let server = MockServer::start().await;
     // Headers come from the recorded fixture (status line skipped).
-    let mut resp = ResponseTemplate::new(403).set_body_raw(
-        r#"{"message":"API rate limit exceeded"}"#,
-        "application/json",
-    );
+    let mut resp =
+        ResponseTemplate::new(403).set_body_raw(r#"{"message":"Forbidden"}"#, "application/json");
     for line in fixture("rate_limited_headers.txt").lines().skip(1) {
         let (k, v) = line.split_once(": ").unwrap();
         resp = resp.insert_header(k, v);
@@ -270,6 +268,71 @@ async fn rate_limited_403() {
             reset_at: Some(Timestamp::from_second(1_795_000_000).unwrap())
         }
     );
+}
+
+async fn forbidden_with(resp: ResponseTemplate) -> GhError {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(resp)
+        .mount(&server)
+        .await;
+    client(&server, FakeRunner::ok("tok"))
+        .my_open_prs()
+        .await
+        .unwrap_err()
+}
+
+fn forbidden(body: &str) -> ResponseTemplate {
+    ResponseTemplate::new(403)
+        .insert_header("x-ratelimit-remaining", "42")
+        .set_body_raw(body.to_string(), "application/json")
+}
+
+#[tokio::test]
+async fn forbidden_403_is_api_error() {
+    let err = forbidden_with(forbidden(r#"{"message":"Forbidden"}"#)).await;
+    assert!(matches!(err, GhError::Api { status: 403, .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn secondary_rate_limit_403_retry_after() {
+    let before = Timestamp::now();
+    let err = forbidden_with(
+        forbidden(r#"{"message":"Forbidden"}"#)
+            .insert_header("retry-after", "60")
+            // A stale primary reset must not override retry-after.
+            .insert_header("x-ratelimit-reset", "1795000000"),
+    )
+    .await;
+    let after = Timestamp::now();
+    let GhError::RateLimited {
+        reset_at: Some(reset),
+    } = err
+    else {
+        panic!("expected RateLimited with reset, got {err:?}");
+    };
+    assert!(
+        reset
+            >= before
+                .checked_add(jiff::SignedDuration::from_secs(60))
+                .unwrap()
+    );
+    assert!(
+        reset
+            <= after
+                .checked_add(jiff::SignedDuration::from_secs(60))
+                .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn secondary_rate_limit_403_body_text() {
+    let err = forbidden_with(forbidden(
+        r#"{"message":"You have exceeded a secondary rate limit. Please wait."}"#,
+    ))
+    .await;
+    assert!(matches!(err, GhError::RateLimited { .. }), "{err:?}");
 }
 
 #[tokio::test]
