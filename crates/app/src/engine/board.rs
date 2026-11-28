@@ -114,15 +114,21 @@ impl Engine {
                 .expect("settings lock")
                 .poll_interval_secs,
         );
+        poll.max(self.backoff_left(last))
+    }
+
+    /// How long until the rate limit seen in `last` or in a later refresh resets (zero when
+    /// none is in force), capped at the longest backoff.
+    pub fn backoff_left(&self, last: &BoardSnapshot) -> Duration {
         let backoff = *self.backoff_until.lock().expect("backoff lock");
         let now = self.clock.now().timestamp();
-        let wait = [last.rate_limited_until, backoff]
+        [last.rate_limited_until, backoff]
             .into_iter()
             .flatten()
             .max()
             .and_then(|until| Duration::try_from(until.duration_since(now)).ok())
-            .unwrap_or_default();
-        poll.max(wait.min(MAX_BACKOFF))
+            .unwrap_or_default()
+            .min(MAX_BACKOFF)
     }
 }
 
@@ -242,6 +248,11 @@ mod tests {
             wait > std::time::Duration::from_secs(599)
                 && wait <= std::time::Duration::from_secs(600)
         );
+        assert_eq!(
+            h.engine.backoff_left(&snap),
+            wait,
+            "the backoff is what makes it long"
+        );
 
         h.gh.set_waiting_on_me(Ok(vec![]));
         let ok = h.engine.refresh_board().await.unwrap();
@@ -250,6 +261,7 @@ mod tests {
             h.engine.next_refresh_in(&ok),
             std::time::Duration::from_secs(180)
         );
+        assert_eq!(h.engine.backoff_left(&ok), std::time::Duration::ZERO);
     }
 
     #[tokio::test]

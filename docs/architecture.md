@@ -215,23 +215,34 @@ until their views exist; Board also shows the GitHub error, if any.
 - **Re-reads.** The lists re-read after each change, after each day tick (the
   tick loop in `main.rs` calls `MainWindow::reload_tasks`) and after a
   Settings save (the day start can move today).
+- **Which day is today.** `Engine::today()` is
+  `max(app_day(now, day_start), last_rollover_day)`. Moving the day start
+  later can put `app_day` back a day, but the store already rolled over to the
+  later day and ignores a rollover that goes backwards, so without the `max`
+  new tasks would land on a day that never rolls over again. The add field
+  reads `today()` inside the engine call, not from the last snapshot.
 - **Today** lists today's `Open` tasks in store position order, with an add
   field on top and a collapsible Done today (`Done` tasks) below. `Dropped`
   tasks are hidden everywhere. **Upcoming** lists the next 7 days under day
-  headers, with `Open` and `Done` tasks.
+  headers, with `Open` and `Done` tasks, then a **Later** group with every
+  `Open` task after that (`Engine::later`), in date order, each row showing
+  its date.
 - **Rows** (`task_row.rs`) are rebuilt every frame and hold no state. The
   rename, notes and link editors live in `TasksView`, keyed by task id.
-  Renaming keeps notes and link, and saving notes and link keeps the title,
-  since `edit_task` writes all three. Only `http` and `https` links are handed
-  to the shell.
+  Renaming calls `Engine::rename_task` and saving notes and link calls
+  `Engine::set_details`; each reads the stored task inside the change and
+  writes only its own fields, so an edit never brings back a value from an
+  old snapshot. Only `http` and `https` links are handed to the shell.
 - **Reorder** uses GPUI's own drag and drop (`on_drag`, `drag_over`,
   `on_drop`). Dropping a row on another row calls
   `move_task(id, target.day, target.position)` with the target's store
   position (which counts hidden done and dropped tasks), so the row lands
   beside its target. Dropping on an Upcoming day header moves the task to the
   end of that day. The row menu (gpui-component `DropdownMenu`) has Move to
-  tomorrow, Pick day (today and the next 7 days, minus the day the task is on)
-  and Drop.
+  tomorrow, Pick day... and Drop. Pick day opens the row's details, which hold
+  a gpui-component `DatePicker` ("Move to") with past days disabled; picking a
+  date moves the task to the end of that day. `move_to_day` refuses a past
+  day with a message.
 - **Settings** (`settings_view.rs`) edits every `Settings` field. Watched
   repos are one per line as `owner/name[@branch][: workflow, workflow]`, which
   round-trips all three fields. Saving validates the form the same way loading
@@ -240,9 +251,15 @@ until their views exist; Board also shows the GitHub error, if any.
   reason is shown; on the first save after a malformed `settings.toml`, that
   file is copied to `settings.toml.bak` (a failed copy aborts the save); the
   file is written atomically; the shared `RwLock<Settings>` is updated, so the
-  day start applies from the next tick and the poll interval and watched repos
-  from the next refresh; a changed autostart flag goes to `set_autostart`
-  (debug builds skip it and say so). Hotkey and autostart go through a
+  day start applies from the next tick; a changed poll interval or watched
+  list wakes the board loop (`UiDeps::wake_board`, a `tokio::sync::Notify`)
+  so it refreshes now, but still waits out a GitHub rate limit
+  (`Engine::backoff_left`); a changed autostart flag goes to `set_autostart`
+  (debug builds skip it and say so). The hotkey is also sent again, unchanged,
+  when it is not known to be registered (it failed at startup, or the last
+  change came back "busy"). After "busy" the hint under the field says the
+  hotkey is unconfirmed (the old or the new one may be active) until a later
+  save or a restart settles it. Hotkey and autostart go through a
   `SystemHooks` trait, so tests use a fake.
 - **Theme.** `apply_theme` follows the Windows light/dark setting
   (`Theme::sync_system_appearance`) and re-runs on every appearance change.

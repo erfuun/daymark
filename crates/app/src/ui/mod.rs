@@ -7,6 +7,8 @@ mod main_window;
 mod settings_view;
 mod task_row;
 mod tasks_view;
+#[cfg(test)]
+mod test_support;
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -54,6 +56,8 @@ pub struct UiDeps {
     /// Startup problems the user should see. Shared, so a problem found after the window opened
     /// (GitHub discovery takes a while) still shows up.
     pub problems: Entity<Problems>,
+    /// Wakes the board poll loop early, after a settings change it should pick up.
+    pub wake_board: Arc<tokio::sync::Notify>,
 }
 
 /// Problems found at startup (or later) that the user should know about.

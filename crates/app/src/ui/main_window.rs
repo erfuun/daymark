@@ -181,3 +181,67 @@ impl Render for MainWindow {
             .child(div().flex_1().h_full().child(content))
     }
 }
+
+#[cfg(test)]
+impl MainWindow {
+    pub fn tasks_view(&self) -> Entity<TasksView> {
+        self.tasks.clone()
+    }
+
+    pub fn settings_view(&self) -> Entity<SettingsView> {
+        self.settings.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::ui::test_support::{open, setup};
+
+    /// Ruling 27: a later day start must not send today back behind the last rollover.
+    #[gpui::test]
+    async fn later_day_start_never_moves_today_behind_rollover(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let engine = s.deps.engine.clone();
+        // 05:00 on D, with the default 04:00 day start: today is D.
+        s.clock
+            .set("2026-03-02T05:00:00+03:30[Asia/Tehran]".parse().unwrap());
+        let d = engine.today();
+        engine.tick().await.unwrap();
+
+        let deps = s.deps.clone();
+        let (main, cx) = open(cx, move |window, cx| MainWindow::new(deps, window, cx));
+        cx.run_until_parked();
+        let (tasks, settings) = main.read_with(cx, |m, _| (m.tasks_view(), m.settings_view()));
+
+        // Save a 06:00 day start through the Settings view.
+        let day_start = settings.read_with(cx, |v, _| v.day_start_input());
+        cx.update(|window, cx| day_start.update(cx, |i, cx| i.set_value("6", window, cx)));
+        cx.update(|window, cx| settings.update(cx, |v, cx| v.save(window, cx)));
+        cx.run_until_parked();
+        assert_eq!(s.deps.settings.read().unwrap().day_start_hour, 6);
+
+        // Add a task from the Today input: it lands on D, not D-1.
+        let input = tasks.read_with(cx, |v, _| v.add_input());
+        cx.update(|window, cx| input.update(cx, |i, cx| i.focus(window, cx)));
+        cx.simulate_input("Review PR");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let on_d = engine.tasks_on(d).unwrap();
+        assert_eq!(on_d.len(), 1, "the task is on D");
+        assert_eq!(on_d[0].day, d);
+
+        // Past the new boundary the next tick finds rollover already done for D, and the task
+        // is still in Today, not carried over.
+        s.clock
+            .set("2026-03-02T06:30:00+03:30[Asia/Tehran]".parse().unwrap());
+        engine.tick().await.unwrap();
+        main.update(cx, |m, cx| m.reload_tasks(cx));
+        cx.run_until_parked();
+        assert_eq!(tasks.read_with(cx, |v, _| v.open_titles()), ["Review PR"]);
+        assert_eq!(tasks.read_with(cx, |v, _| v.open_badges()), [None]);
+        assert_eq!(engine.tasks_on(d).unwrap()[0].carried_over, 0);
+    }
+}

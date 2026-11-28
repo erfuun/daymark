@@ -26,14 +26,17 @@ To be written. Daymark reuses the GitHub CLI login (`gh auth login`).
   today** below, and un-ticking it brings it back.
 - Double-click a title to rename it (Enter saves, Escape cancels). The ▸ arrow
   opens notes and a link; **Open link** opens it in the browser.
-- The ⋯ menu moves a task to tomorrow or to another day in the next week, or
-  drops it. Drag a row onto another to reorder.
+- The ⋯ menu moves a task to tomorrow, opens a calendar to pick any day from
+  today on (**Pick day...**), or drops it. Drag a row onto another to reorder.
 - Open tasks left at the end of a day move to the next day at the day start
   (04:00 by default) and get a `↻N` badge, N being how many times they moved.
-- **Upcoming** shows the next 7 days. Drag a task onto a day's header to move
-  it there.
+- **Upcoming** shows the next 7 days, then **Later** with every open task
+  further out, each with its date. Drag a task onto a day's header to move it
+  there.
 - **Settings** changes the hotkey, the day start, the GitHub poll interval,
-  the watched repositories and Start with Windows. Changes apply at once.
+  the watched repositories and Start with Windows, without a restart. A new
+  poll interval or watched repo refreshes the board straight away, unless
+  GitHub has asked Daymark to wait.
 
 ## Hotkeys
 

@@ -10,15 +10,13 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
+use gpui_component::date_picker::{DatePicker, DatePickerState};
 use gpui_component::input::{Escape, Input, InputState, Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use jiff::{civil::Date, ToSpan};
 
 use super::tasks_view::TasksView;
-
-/// How many days ahead "Pick day" offers.
-const PICK_DAYS: i64 = 7;
 
 /// The `↻N` badge for a task carried over `N` times, if any.
 pub fn carry_badge(task: &Task) -> Option<SharedString> {
@@ -36,13 +34,15 @@ pub fn day_label(day: Date, today: Date) -> SharedString {
     }
 }
 
-/// The notes and link editors of an expanded row.
+/// The editors of an expanded row.
 #[derive(Clone)]
 pub struct Details {
     /// Free-form notes.
     pub notes: Entity<TextareaState>,
     /// The link, opened in the browser.
     pub link: Entity<InputState>,
+    /// "Move to": picking a date moves the task to that day.
+    pub day: Entity<DatePickerState>,
 }
 
 /// What a dragged row carries.
@@ -80,6 +80,7 @@ pub struct TaskRow {
     today: Date,
     rename: Option<Entity<InputState>>,
     details: Option<Details>,
+    show_date: bool,
 }
 
 impl TaskRow {
@@ -91,7 +92,14 @@ impl TaskRow {
             today,
             rename: None,
             details: None,
+            show_date: false,
         }
+    }
+
+    /// Shows the task's date on the row (rows outside a day group).
+    pub fn show_date(mut self, show: bool) -> TaskRow {
+        self.show_date = show;
+        self
     }
 
     /// Shows `input` in place of the title (the row is being renamed).
@@ -124,6 +132,7 @@ impl RenderOnce for TaskRow {
             today,
             rename,
             details,
+            show_date,
         } = self;
         let id = task.id;
         let key = id.0.simple().to_string();
@@ -168,6 +177,12 @@ impl RenderOnce for TaskRow {
                 .into_any_element(),
         };
 
+        let date = show_date.then(|| {
+            div()
+                .text_xs()
+                .text_color(muted_fg)
+                .child(day_label(task.day, today))
+        });
         let badge = carry_badge(&task).map(|text| {
             div()
                 .px_1p5()
@@ -188,7 +203,7 @@ impl RenderOnce for TaskRow {
                 move |_, window, cx| with_view(&view, cx, |v, cx| v.toggle_details(id, window, cx))
             });
 
-        let menu = open.then(|| row_menu(&key, &task, &view, today));
+        let menu = open.then(|| row_menu(&key, &task, &view));
 
         let mut row = h_flex()
             .id(SharedString::from(format!("row-{key}")))
@@ -207,6 +222,7 @@ impl RenderOnce for TaskRow {
                     .child(checkbox),
             )
             .child(title)
+            .children(date)
             .children(badge)
             .child(expand)
             .children(menu);
@@ -236,16 +252,16 @@ impl RenderOnce for TaskRow {
     }
 }
 
-/// The ⋯ menu: Move to tomorrow, Pick day, Drop.
-fn row_menu(key: &str, task: &Task, view: &WeakEntity<TasksView>, today: Date) -> impl IntoElement {
-    let (id, current) = (task.id, task.day);
+/// The ⋯ menu: Move to tomorrow, Pick day (opens the date picker in the details), Drop.
+fn row_menu(key: &str, task: &Task, view: &WeakEntity<TasksView>) -> impl IntoElement {
+    let id = task.id;
     let view = view.clone();
     Button::new(SharedString::from(format!("menu-{key}")))
         .label("⋯")
         .ghost()
         .xsmall()
         .tooltip("More")
-        .dropdown_menu(move |menu, window, cx| {
+        .dropdown_menu(move |menu, _, _| {
             let tomorrow = view.clone();
             let picker = view.clone();
             let dropper = view.clone();
@@ -254,21 +270,11 @@ fn row_menu(key: &str, task: &Task, view: &WeakEntity<TasksView>, today: Date) -
                     with_view(&tomorrow, cx, |v, cx| v.move_to_tomorrow(id, cx))
                 }),
             )
-            .submenu("Pick day", window, cx, move |mut menu, _, _| {
-                for offset in 0..=PICK_DAYS {
-                    let Ok(day) = today.checked_add(offset.days()) else {
-                        continue;
-                    };
-                    if day == current {
-                        continue;
-                    }
-                    let view = picker.clone();
-                    menu = menu.item(PopupMenuItem::new(day_label(day, today)).on_click(
-                        move |_, _, cx| with_view(&view, cx, |v, cx| v.move_to_day(id, day, cx)),
-                    ));
-                }
-                menu
-            })
+            .item(
+                PopupMenuItem::new("Pick day...").on_click(move |_, window, cx| {
+                    with_view(&picker, cx, |v, cx| v.pick_day(id, window, cx))
+                }),
+            )
             .separator()
             .item(
                 PopupMenuItem::new("Drop")
@@ -289,6 +295,12 @@ fn details_panel(
         .pr_2()
         .pb_2()
         .gap_2()
+        .child(
+            h_flex()
+                .gap_2()
+                .child(div().text_sm().child("Move to"))
+                .child(div().w(px(200.)).child(DatePicker::new(&details.day))),
+        )
         .child(Textarea::new(&details.notes).small())
         .child(
             h_flex()

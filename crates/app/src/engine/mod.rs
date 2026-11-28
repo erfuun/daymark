@@ -67,9 +67,23 @@ impl Engine {
         self.settings.read().expect("settings lock").day_start()
     }
 
-    /// The current app day.
+    /// The current app day: the clock's app day, but never before the last rollover.
+    ///
+    /// Moving the day start later than the current hour makes the clock's app day step back
+    /// to a day rollover has already passed. Tasks added to that day would never roll over
+    /// (rollover is done for the newer day) and drop out of every view, so today stays on the
+    /// rollover day until the clock catches up. The store's own rule, that a clock running
+    /// backwards never rolls over again, is unchanged.
     pub fn today(&self) -> Date {
-        app_day(&self.clock.now(), self.day_start())
+        let day = app_day(&self.clock.now(), self.day_start());
+        match self.store.last_rollover_day() {
+            Ok(Some(last)) => day.max(last),
+            Ok(None) => day,
+            Err(e) => {
+                tracing::warn!("could not read the last rollover day: {e}");
+                day
+            }
+        }
     }
 
     /// Adds an open task at the end of `day`.
@@ -133,6 +147,26 @@ impl Engine {
         Ok(())
     }
 
+    /// Renames a task, keeping its notes and link as stored now. The title is normalized and
+    /// validated as in `Task::new`.
+    pub fn rename_task(&self, id: TaskId, title: &str) -> Result<(), EngineError> {
+        let task = self.task(id)?;
+        self.edit_task(id, title, task.notes, task.link)
+    }
+
+    /// Sets a task's notes and link, keeping its title as stored now.
+    pub fn set_details(
+        &self,
+        id: TaskId,
+        notes: Option<String>,
+        link: Option<String>,
+    ) -> Result<(), EngineError> {
+        self.change(id, |t| {
+            t.notes = notes;
+            t.link = link;
+        })
+    }
+
     /// All tasks on `day`, in position order.
     pub fn tasks_on(&self, day: Date) -> Result<Vec<Task>, StoreError> {
         self.store.tasks_on(day)
@@ -149,6 +183,15 @@ impl Engine {
                 Ok((day, self.store.tasks_on(day)?))
             })
             .collect()
+    }
+
+    /// Every task dated more than `days` days after today, in (day, position) order.
+    pub fn later(&self, days: u8) -> Result<Vec<Task>, StoreError> {
+        let from = self
+            .today()
+            .checked_add(Span::new().days(i64::from(days) + 1))
+            .expect("date within range");
+        self.store.tasks_between(from, Date::MAX)
     }
 }
 
@@ -299,6 +342,67 @@ mod tests {
         );
         let missing = daymark_core::TaskId::new();
         assert!(h.engine.complete_task(missing).is_err());
+    }
+
+    #[tokio::test]
+    async fn today_never_goes_behind_the_last_rollover() {
+        let h = harness("2026-03-02T05:00:00+03:30[Asia/Tehran]");
+        let d = h.engine.today();
+        h.engine.tick().await.unwrap();
+        h.settings.write().unwrap().day_start_hour = 6;
+        assert_eq!(
+            h.engine.today(),
+            d,
+            "05:00 is before 06:00 but D already rolled over"
+        );
+        // 07:00 the next day is past the new 06:00 start: the clock leads again.
+        h.clock.advance(1.day());
+        h.clock.advance(2.hours());
+        assert_eq!(h.engine.today(), d.checked_add(1.day()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn rename_and_details_change_only_their_fields() {
+        let h = harness(DAY1);
+        let t = h.engine.add_task("old", h.engine.today()).unwrap();
+        h.engine
+            .set_details(t.id, Some("n".into()), Some("https://x.test".into()))
+            .unwrap();
+        h.engine.rename_task(t.id, "new").unwrap();
+        let s = &h.engine.tasks_on(t.day).unwrap()[0];
+        assert_eq!(s.title, "new");
+        assert_eq!(s.notes.as_deref(), Some("n"));
+        assert_eq!(s.link.as_deref(), Some("https://x.test"));
+        h.engine.set_details(t.id, None, None).unwrap();
+        let s = &h.engine.tasks_on(t.day).unwrap()[0];
+        assert_eq!((s.title.as_str(), s.notes.as_deref()), ("new", None));
+        assert!(matches!(
+            h.engine.rename_task(t.id, " "),
+            Err(EngineError::Task(TaskError::EmptyTitle))
+        ));
+    }
+
+    #[tokio::test]
+    async fn later_lists_tasks_beyond_the_window() {
+        let h = harness(DAY1);
+        let today = h.engine.today();
+        h.engine
+            .add_task("in window", today.checked_add(7.days()).unwrap())
+            .unwrap();
+        h.engine
+            .add_task("far", today.checked_add(90.days()).unwrap())
+            .unwrap();
+        h.engine
+            .add_task("near", today.checked_add(8.days()).unwrap())
+            .unwrap();
+        let later: Vec<_> = h
+            .engine
+            .later(7)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.title)
+            .collect();
+        assert_eq!(later, ["near", "far"]);
     }
 
     #[tokio::test]

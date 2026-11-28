@@ -69,20 +69,31 @@ suite creates a tray icon, registers a hotkey or touches the registry.
 platform. `tasks_view::tests::setup` builds an engine without GitHub over a
 temp store and `FakeClock`, an inline `Rt` (`Rt::inline()`, so no tokio
 runtime or `allow_parking` is needed and the tests are deterministic) and a
-`FakeHooks` that records hotkey and autostart calls. Views open inside
+`FakeHooks` that records hotkey and autostart calls. It lives in
+`crates/app/src/ui/test_support.rs` (test builds only). Views open inside
 gpui-component's `Root`, as in the app.
 
 - `tasks_view`: adding from the Today field by typing and pressing Enter,
   completing and reopening, Move to tomorrow showing in Upcoming, a rollover
   after a tick showing `↻1`, dropping a row onto another (with a hidden done
-  task between them), renaming without losing notes and link, a real mouse
-  drag and a checkbox click (rows carry `debug_selector`s, which exist only in
-  test builds), and drawing rows in every state (badge, done, renaming,
-  expanded, Upcoming).
+  task between them), renaming without losing notes and link, Escape
+  cancelling a rename, real mouse drags up and down and a checkbox click (rows
+  carry `debug_selector`s, which exist only in test builds), picking a day 30
+  days out in the date picker (the task shows under Later; a past day is
+  refused), and drawing rows in every state (badge, done, renaming, expanded,
+  Upcoming).
+- `main_window`: at 05:00 with the store rolled over to that day, saving a day
+  start of 6 and adding from the Today field puts the task on that day, and at
+  06:30 it is still in Today with no `↻` badge.
 - `settings_view`: the first save after a malformed file writes
   `settings.toml.bak` and later saves leave it alone; a new day start moves
-  rollover on the next tick; a failed ("busy") hotkey is not saved and the
-  form shows the old one; the watched-repos line format round-trips.
+  rollover on the next tick; a failed ("busy") hotkey is not saved, the form
+  shows the old one, the hint says it is unconfirmed and the next save asks
+  again; a hotkey that failed at startup is asked for again on save, unchanged;
+  a new poll interval wakes the board loop and a new day start does not; the
+  watched-repos line format round-trips.
+- `runtime`: `wait_or_wake` sleeps the full wait, or ends early (and at once
+  for a notification sent before it starts).
 
 The icon generator has its own test: `cargo test -p xtask` checks that the
 background of the brand mark becomes transparent and the sun stays opaque.
@@ -147,13 +158,15 @@ test tasks afterwards (Drop them).
    then collapse and expand again: they were kept. Click Open link: the default
    browser opens it. A link that is not `http(s)://` is refused with a message.
 6. Row menu (⋯): Move to tomorrow moves the task to Upcoming under Tomorrow.
-   Pick day lists today and the next 7 days, minus the day the task is already
-   on, and moves it to the one picked. Drop removes it
+   Pick day... opens the row's details with a "Move to" calendar where past
+   days are greyed out; picking a day moves the task there (a day more than a
+   week out shows under Later in Upcoming, with its date). Drop removes it
    from every list.
 7. Drag a row onto another row: it takes that row's place. In Upcoming, drag a
    row onto another day's header: it moves to the end of that day.
 8. Upcoming shows the next 7 days under day headers ("Tomorrow", then for
-   example "Mon 30 Nov"), with the same rows.
+   example "Mon 30 Nov"), with the same rows, then Later when a task is
+   further out.
 9. Rollover: with an open task today, set Day starts at to the next hour in
    Settings and save, or leave Daymark running past the day start. Within a
    minute the task shows on the new day with a `↻1` badge, without a restart.
@@ -162,13 +175,15 @@ test tasks afterwards (Drop them).
     combo (for example `Ctrl+Alt+Shift+F12`) and save: the line says "Active",
     the hotkey works at once and `settings.toml` holds it. Open the tray menu,
     then save another combo within 2 s: the view says the tray was busy and to
-    try again, and `settings.toml` keeps the old combo.
+    try again, the hint says the old or the new combo may be active, and
+    `settings.toml` keeps the old combo. Close the menu and save again: the
+    hint says "Active".
 11. Quit, put `day_start_hour = = 3` in `settings.toml` and launch: Settings
     shows the error at the top. Save once: `settings.toml.bak` holds the broken
     text and `settings.toml` is valid. Save again: the `.bak` is unchanged.
-12. Day start, poll interval and watched repos apply without a restart (the
-    log's "next board refresh in N s" follows the new interval after the next
-    refresh). (release build) Turning Start with Windows off removes the Run
+12. Day start, poll interval and watched repos apply without a restart:
+    saving a new poll interval refreshes the board at once and the log's "next
+    board refresh in N s" shows the new interval. (release build) Turning Start with Windows off removes the Run
     value; a debug build says it leaves the Run entry alone.
 13. Log out of `gh` (`gh auth logout`) and launch: Board and Settings show
     "GitHub is not connected". Log back in afterwards.

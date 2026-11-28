@@ -18,7 +18,7 @@ mod ui;
 
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use daymark_core::{Settings, SystemClock};
 use daymark_github::{GhError, GitHubClient, GitHubSource, SystemRunner};
@@ -36,7 +36,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::engine::Engine;
 use crate::paths::AppPaths;
-use crate::runtime::Rt;
+use crate::runtime::{wait_or_wake, Rt};
 use crate::settings_file::{load_settings, LoadedSettings};
 use crate::shell::{spawn_shell, ShellEvent, ShellHandle};
 use crate::ui::{MainWindow, Problems, SystemHooks, UiDeps, UiFuture};
@@ -61,6 +61,8 @@ struct AppState {
     main_window: Option<WindowHandle<Root>>,
     /// The main window's root view, once the window exists.
     main_view: Option<Entity<MainWindow>>,
+    /// Wakes the board poll loop early (after a settings save).
+    wake_board: Arc<tokio::sync::Notify>,
 }
 
 impl Global for AppState {}
@@ -160,6 +162,7 @@ fn main() {
                 shell: Some(shell),
                 main_window: None,
                 main_view: None,
+                wake_board: Arc::new(tokio::sync::Notify::new()),
             });
             if start_hidden {
                 tracing::info!("started at login; staying in the tray");
@@ -199,12 +202,13 @@ fn quit(cx: &mut App) {
 
 /// Connects GitHub off the UI thread, then runs the day tick and the board poller.
 fn start_engine(cx: &mut App) {
-    let (engine, rt, settings) = {
+    let (engine, rt, settings, wake_board) = {
         let state = cx.global::<AppState>();
         (
             state.engine.clone(),
             state.rt.clone(),
             state.settings.clone(),
+            state.wake_board.clone(),
         )
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -268,11 +272,15 @@ fn start_engine(cx: &mut App) {
             let refreshed = rt
                 .run(async move {
                     let snapshot = e.refresh_board().await?;
-                    Ok::<_, StoreError>(e.next_refresh_in(&snapshot))
+                    Ok::<_, StoreError>((e.next_refresh_in(&snapshot), e.backoff_left(&snapshot)))
                 })
                 .await;
+            let mut hold_until = None;
             let wait = match refreshed {
-                Ok(Ok(wait)) => Some(wait),
+                Ok(Ok((wait, hold))) => {
+                    hold_until = Some(Instant::now() + hold);
+                    Some(wait)
+                }
                 Ok(Err(e)) => {
                     tracing::warn!("board refresh failed: {e}");
                     None
@@ -288,7 +296,22 @@ fn start_engine(cx: &mut App) {
                 Duration::from_secs(settings.poll_interval_secs)
             });
             tracing::info!("next board refresh in {} s", wait.as_secs());
-            cx.background_executor().timer(wait).await;
+            // A settings save wakes this early, so a new poll interval or watched repo takes
+            // effect now; a GitHub rate limit still holds the next call back.
+            let woken = rt
+                .run(wait_or_wake(wait, wake_board.clone()))
+                .await
+                .unwrap_or(false);
+            let hold = hold_until.map_or(Duration::ZERO, |t| {
+                t.saturating_duration_since(Instant::now())
+            });
+            if woken && !hold.is_zero() {
+                tracing::info!(
+                    "settings changed; GitHub asked to wait {} s",
+                    hold.as_secs()
+                );
+                cx.background_executor().timer(hold).await;
+            }
         }
     })
     .detach();
@@ -380,6 +403,7 @@ fn ui_deps(cx: &App) -> UiDeps {
             rt: state.rt.clone(),
         }),
         problems: state.problems.clone(),
+        wake_board: state.wake_board.clone(),
     }
 }
 

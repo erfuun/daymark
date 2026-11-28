@@ -86,6 +86,9 @@ pub struct SettingsView {
     watched: Entity<TextareaState>,
     autostart: bool,
     saving: bool,
+    /// After the tray was too busy to confirm a hotkey change: the saved hotkey, then each one
+    /// asked for since. Any of them may be the one registered. The next save asks again.
+    hotkey_unconfirmed: Vec<String>,
     notes: Vec<Note>,
     _subscriptions: Vec<Subscription>,
 }
@@ -120,6 +123,7 @@ impl SettingsView {
             poll,
             watched,
             saving: false,
+            hotkey_unconfirmed: Vec::new(),
             notes: Vec::new(),
             _subscriptions: vec![observe],
         }
@@ -172,8 +176,13 @@ impl SettingsView {
             }
         };
         let old = self.current.clone();
-        let hotkey_request =
-            (new.hotkey != old.hotkey).then(|| self.deps.hooks.set_hotkey(&new.hotkey, cx));
+        // Also ask again for an unchanged combination that is not known to be registered (it
+        // failed at startup, or the last change was not confirmed): saving retries it.
+        let retry =
+            self.deps.problems.read(cx).hotkey.is_some() || !self.hotkey_unconfirmed.is_empty();
+        let hotkey_request = (new.hotkey != old.hotkey || retry)
+            .then(|| self.deps.hooks.set_hotkey(&new.hotkey, cx));
+        let asked = new.hotkey.clone();
         let back_up = self.deps.problems.read(cx).settings.is_some();
         let UiDeps {
             rt,
@@ -181,6 +190,7 @@ impl SettingsView {
             settings_path: path,
             settings: shared,
             problems,
+            wake_board,
             ..
         } = self.deps.clone();
         self.saving = true;
@@ -190,6 +200,7 @@ impl SettingsView {
         cx.spawn_in(window, async move |this, cx| {
             let mut notes = Vec::new();
             let mut hotkey_changed = false;
+            let mut hotkey_busy = false;
             if let Some(request) = hotkey_request {
                 match request.await {
                     Ok(()) => {
@@ -198,6 +209,7 @@ impl SettingsView {
                     }
                     Err(e) => {
                         tracing::warn!("hotkey {} not applied: {e}", new.hotkey);
+                        hotkey_busy = e == HOTKEY_BUSY;
                         notes.push(Note::Error(hotkey_failure(&new.hotkey, &old.hotkey, &e)));
                         // Never persist a hotkey the shell did not confirm.
                         new.hotkey = old.hotkey.clone();
@@ -213,7 +225,17 @@ impl SettingsView {
             let saved = match persisted {
                 Ok(backup) => {
                     tracing::info!("settings saved");
-                    notes.push(Note::Info("Saved. Changes apply now.".into()));
+                    notes.push(Note::Info("Saved and applied.".into()));
+                    if new.poll_interval_secs != old.poll_interval_secs
+                        || new.watched != old.watched
+                    {
+                        // The board loop refreshes now instead of at the old interval.
+                        wake_board.notify_one();
+                        notes.push(Note::Info(
+                            "The board refreshes now (later if GitHub asked Daymark to wait)."
+                                .into(),
+                        ));
+                    }
                     if let Some(bak) = backup {
                         notes.push(Note::Info(format!(
                             "Your previous settings.toml was copied to {}.",
@@ -247,6 +269,17 @@ impl SettingsView {
                     // Registered but not written: it is still the hotkey in effect.
                     this.current.hotkey = new.hotkey.clone();
                 }
+                if hotkey_changed {
+                    this.hotkey_unconfirmed.clear();
+                } else if hotkey_busy {
+                    // Keep every combination that may have landed, not just the latest.
+                    let unconfirmed = &mut this.hotkey_unconfirmed;
+                    for combo in [this.current.hotkey.clone(), asked] {
+                        if !unconfirmed.contains(&combo) {
+                            unconfirmed.push(combo);
+                        }
+                    }
+                }
                 let effective = this.current.hotkey.clone();
                 this.hotkey
                     .update(cx, |i, cx| i.set_value(effective, window, cx));
@@ -267,6 +300,29 @@ impl SettingsView {
             });
         })
         .detach();
+    }
+
+    /// The line under the hotkey field: what is known about the registered hotkey.
+    fn hotkey_hint(&self, problems: &super::Problems) -> (SharedString, bool) {
+        if let Some((last, rest)) = self.hotkey_unconfirmed.split_last() {
+            let which = match rest {
+                [] => format!("{last} may not be registered"),
+                [one] => format!("either {one} or {last} is active"),
+                _ => format!("one of {} or {last} is active", rest.join(", ")),
+            };
+            return (
+                format!(
+                    "Unconfirmed: {which} (the tray was busy). Save again or restart Daymark \
+                     to settle it."
+                )
+                .into(),
+                true,
+            );
+        }
+        match &problems.hotkey {
+            Some(e) => (format!("Not active: {e}").into(), true),
+            None => (format!("Active: {}", self.current.hotkey).into(), false),
+        }
     }
 
     fn render_field(
@@ -292,15 +348,19 @@ impl SettingsView {
 
 impl gpui::EventEmitter<SettingsSaved> for SettingsView {}
 
+#[cfg(test)]
+impl SettingsView {
+    pub fn day_start_input(&self) -> Entity<InputState> {
+        self.day_start.clone()
+    }
+}
+
 impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let problems = self.deps.problems.read(cx).clone();
         let theme = cx.theme();
         let (muted, danger, success) = (theme.muted_foreground, theme.danger, theme.success);
-        let hotkey_hint = match &problems.hotkey {
-            Some(e) => (format!("Not active: {e}").into(), true),
-            None => (format!("Active: {}", self.current.hotkey).into(), false),
-        };
+        let hotkey_hint = self.hotkey_hint(&problems);
         div()
             .id("settings-scroll")
             .size_full()
@@ -411,7 +471,9 @@ fn persist(
 
 /// The message for a hotkey that did not change.
 fn hotkey_failure(wanted: &str, kept: &str, error: &str) -> String {
-    if error == HOTKEY_BUSY {
+    if error == HOTKEY_BUSY && wanted == kept {
+        "Hotkey not confirmed: the tray was busy. Close the tray menu and try again.".to_string()
+    } else if error == HOTKEY_BUSY {
         format!(
             "Hotkey not confirmed: the tray was busy. It may still switch to {wanted} in a \
              moment, but {kept} stays saved. Close the tray menu and try again."
@@ -429,7 +491,7 @@ mod tests {
 
     use super::*;
     use crate::settings_file::load_settings;
-    use crate::ui::tasks_view::tests::{open, setup};
+    use crate::ui::test_support::{open, setup};
 
     fn set(input: &Entity<InputState>, value: &str, cx: &mut gpui::VisualTestContext) {
         let value = value.to_string();
@@ -553,5 +615,89 @@ mod tests {
                 .any(|n| matches!(n, Note::Error(t) if t.contains("try again"))),
             "{notes:?}"
         );
+        // The hint does not claim either combination is the active one.
+        let (hint, _) = view.read_with(cx, |v, cx| v.hotkey_hint(v.deps.problems.read(cx)));
+        assert!(!hint.starts_with("Active"), "{hint}");
+        assert!(
+            hint.contains("Ctrl+Alt+Space") && hint.contains("Ctrl+Alt+Shift+F12"),
+            "{hint}"
+        );
+
+        // Saving the reset form while the tray is still busy keeps both as candidates.
+        cx.update(|window, cx| view.update(cx, |v, cx| v.save(window, cx)));
+        cx.run_until_parked();
+        assert_eq!(
+            *s.hooks.hotkeys.borrow(),
+            ["Ctrl+Alt+Shift+F12", "Ctrl+Alt+Space"]
+        );
+        let (hint, _) = view.read_with(cx, |v, cx| v.hotkey_hint(v.deps.problems.read(cx)));
+        assert!(
+            hint.contains("either Ctrl+Alt+Space or Ctrl+Alt+Shift+F12"),
+            "{hint}"
+        );
+
+        // The next save asks again and settles it.
+        *s.hooks.hotkey_result.borrow_mut() = None;
+        set(&hotkey, "Ctrl+Alt+Shift+F12", cx);
+        cx.update(|window, cx| view.update(cx, |v, cx| v.save(window, cx)));
+        cx.run_until_parked();
+        assert_eq!(
+            load_settings(&s.deps.settings_path).settings.hotkey,
+            "Ctrl+Alt+Shift+F12"
+        );
+        let (hint, _) = view.read_with(cx, |v, cx| v.hotkey_hint(v.deps.problems.read(cx)));
+        assert_eq!(hint, "Active: Ctrl+Alt+Shift+F12");
+    }
+
+    #[gpui::test]
+    async fn saving_retries_a_hotkey_that_failed_at_startup(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        cx.update(|cx| {
+            s.deps.problems.update(cx, |p, _| {
+                p.hotkey = Some("Ctrl+Alt+Space is taken by another app".into())
+            })
+        });
+        let deps = s.deps.clone();
+        let (view, cx) = open(cx, move |window, cx| SettingsView::new(deps, window, cx));
+        let (hint, is_error) = view.read_with(cx, |v, cx| v.hotkey_hint(v.deps.problems.read(cx)));
+        assert!(hint.starts_with("Not active") && is_error, "{hint}");
+
+        // Same combination: saving asks the shell again.
+        cx.update(|window, cx| view.update(cx, |v, cx| v.save(window, cx)));
+        cx.run_until_parked();
+        assert_eq!(*s.hooks.hotkeys.borrow(), ["Ctrl+Alt+Space"]);
+        assert!(s.deps.problems.read_with(cx, |p, _| p.hotkey.is_none()));
+        let (hint, _) = view.read_with(cx, |v, cx| v.hotkey_hint(v.deps.problems.read(cx)));
+        assert_eq!(hint, "Active: Ctrl+Alt+Space");
+
+        // Once it is registered, an unchanged hotkey is not asked for again.
+        cx.update(|window, cx| view.update(cx, |v, cx| v.save(window, cx)));
+        cx.run_until_parked();
+        assert_eq!(s.hooks.hotkeys.borrow().len(), 1);
+    }
+
+    #[gpui::test]
+    async fn saving_github_settings_wakes_the_board(cx: &mut TestAppContext) {
+        use std::future::Future as _;
+        use std::task::{Context as TaskCx, Waker};
+        let s = setup(cx, None);
+        let woken = || {
+            let wait = std::pin::pin!(s.deps.wake_board.notified());
+            wait.poll(&mut TaskCx::from_waker(Waker::noop())).is_ready()
+        };
+        let deps = s.deps.clone();
+        let (view, cx) = open(cx, move |window, cx| SettingsView::new(deps, window, cx));
+
+        // Day start only: the board is left alone.
+        let (day_start, poll) = view.read_with(cx, |v, _| (v.day_start.clone(), v.poll.clone()));
+        set(&day_start, "6", cx);
+        cx.update(|window, cx| view.update(cx, |v, cx| v.save(window, cx)));
+        cx.run_until_parked();
+        assert!(!woken());
+
+        set(&poll, "120", cx);
+        cx.update(|window, cx| view.update(cx, |v, cx| v.save(window, cx)));
+        cx.run_until_parked();
+        assert!(woken());
     }
 }

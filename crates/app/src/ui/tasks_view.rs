@@ -1,4 +1,5 @@
-//! Today (open tasks, the add field and Done today) and Upcoming (the next 7 days).
+//! Today (open tasks, the add field and Done today) and Upcoming (the next 7 days, then every
+//! open task further out under "Later").
 //!
 //! Every change runs on the runtime as "mutate, then read a fresh snapshot" under one lock, so
 //! the snapshot that comes back reflects every change made before it. Snapshots carry a sequence
@@ -9,6 +10,8 @@ use std::sync::Arc;
 
 use daymark_core::{Task, TaskId, TaskStatus};
 use gpui::{div, prelude::*, px, Context, Entity, SharedString, Subscription, Window};
+use gpui_component::calendar::{Date as PickedDate, Matcher};
+use gpui_component::date_picker::{DatePickerEvent, DatePickerState};
 use gpui_component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_component::{h_flex, v_flex, ActiveTheme as _};
 use jiff::{civil::Date, ToSpan};
@@ -39,6 +42,8 @@ struct Snapshot {
     done: Vec<Task>,
     /// The next days and their open and done tasks (dropped ones are hidden).
     upcoming: Vec<(Date, Vec<Task>)>,
+    /// Open tasks dated after the Upcoming window, by date.
+    later: Vec<Task>,
 }
 
 impl Snapshot {
@@ -63,11 +68,17 @@ impl Snapshot {
                 (day, shown)
             })
             .collect();
+        let later = engine
+            .later(UPCOMING_DAYS)?
+            .into_iter()
+            .filter(|t| t.status == TaskStatus::Open)
+            .collect();
         Ok(Snapshot {
             today: Some(today),
             open: of(TaskStatus::Open),
             done: of(TaskStatus::Done),
             upcoming,
+            later,
         })
     }
 
@@ -76,6 +87,7 @@ impl Snapshot {
             .iter()
             .chain(&self.done)
             .chain(self.upcoming.iter().flat_map(|(_, tasks)| tasks))
+            .chain(&self.later)
             .find(|t| t.id == id)
     }
 }
@@ -94,6 +106,12 @@ struct Rename {
     _enter: Subscription,
 }
 
+/// An expanded row's editors, and the subscription that moves the task when a day is picked.
+struct Expanded {
+    details: Details,
+    _picked: Subscription,
+}
+
 /// The Today and Upcoming lists.
 pub struct TasksView {
     deps: UiDeps,
@@ -105,7 +123,7 @@ pub struct TasksView {
     ops: Arc<tokio::sync::Mutex<u64>>,
     add_input: Entity<InputState>,
     rename: Option<Rename>,
-    details: HashMap<TaskId, Details>,
+    details: HashMap<TaskId, Expanded>,
     done_open: bool,
     error: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
@@ -227,9 +245,9 @@ impl TasksView {
         if title.trim().is_empty() {
             return;
         }
-        let Some(today) = self.today() else { return };
         self.error = None;
-        self.run_op(move |e| e.add_task(&title, today).map(drop), cx);
+        // The engine's today, not the snapshot's: the day may have moved since it was read.
+        self.run_op(move |e| e.add_task(&title, e.today()).map(drop), cx);
     }
 
     /// Completes (`done`) or reopens a task.
@@ -253,9 +271,21 @@ impl TasksView {
         }
     }
 
-    /// Moves a task to the end of `day`.
+    /// Moves a task to the end of `day`. Past days are refused: no view shows them.
     pub fn move_to_day(&mut self, id: TaskId, day: Date, cx: &mut Context<Self>) {
+        if self.today().is_some_and(|today| day < today) {
+            self.error = Some(format!("Not moved: {day} is in the past").into());
+            cx.notify();
+            return;
+        }
         self.run_op(move |e| e.move_task(id, day, u32::MAX), cx);
+    }
+
+    /// Opens the row's details, where the "Move to" date picker is.
+    pub fn pick_day(&mut self, id: TaskId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.details.contains_key(&id) {
+            self.toggle_details(id, window, cx);
+        }
     }
 
     /// Marks a task dropped; it leaves the lists.
@@ -304,11 +334,13 @@ impl TasksView {
             return;
         };
         let title = rename.input.read(cx).value().to_string();
-        if let Some(task) = self.snapshot.find(rename.id) {
-            if title.trim() != task.title {
-                let (notes, link) = (task.notes.clone(), task.link.clone());
-                self.run_op(move |e| e.edit_task(rename.id, &title, notes, link), cx);
-            }
+        let unchanged = self
+            .snapshot
+            .find(rename.id)
+            .is_some_and(|t| t.title == title.trim());
+        if !unchanged {
+            // Notes and link are read from the store inside the change, not from the snapshot.
+            self.run_op(move |e| e.rename_task(rename.id, &title), cx);
         }
         cx.notify();
     }
@@ -344,13 +376,36 @@ impl TasksView {
                 .placeholder("https://")
                 .default_value(link)
         });
-        self.details.insert(id, Details { notes, link });
+        let (day, today) = (task.day, self.today().unwrap_or(task.day));
+        let picker = cx.new(|cx| {
+            let mut state = DatePickerState::new(window, cx)
+                .disabled_matcher(Matcher::custom(move |d| *d < today));
+            state.set_date(day, window, cx);
+            state
+        });
+        let picked = cx.subscribe_in(&picker, window, move |this, _, ev, _, cx| {
+            let DatePickerEvent::Change(value) = ev;
+            if let PickedDate::Single(Some(day)) = value.date() {
+                this.move_to_day(id, day, cx);
+            }
+        });
+        self.details.insert(
+            id,
+            Expanded {
+                details: Details {
+                    notes,
+                    link,
+                    day: picker,
+                },
+                _picked: picked,
+            },
+        );
         cx.notify();
     }
 
     /// Saves the notes and link of an expanded row. The title is kept.
     pub fn save_details(&mut self, id: TaskId, cx: &mut Context<Self>) {
-        let (Some(details), Some(task)) = (self.details.get(&id), self.snapshot.find(id)) else {
+        let Some(details) = self.details.get(&id).map(|e| &e.details) else {
             return;
         };
         let non_empty = |s: SharedString| {
@@ -359,8 +414,8 @@ impl TasksView {
         };
         let notes = non_empty(details.notes.read(cx).value());
         let link = non_empty(details.link.read(cx).value());
-        let title = task.title.clone();
-        self.run_op(move |e| e.edit_task(id, &title, notes, link), cx);
+        // The title is read from the store inside the change, not from the snapshot.
+        self.run_op(move |e| e.set_details(id, notes, link), cx);
     }
 
     /// Opens the row's link in the browser. Only `http` and `https` links are opened.
@@ -368,7 +423,7 @@ impl TasksView {
         let typed = self
             .details
             .get(&id)
-            .map(|d| d.link.read(cx).value().trim().to_string());
+            .map(|e| e.details.link.read(cx).value().trim().to_string());
         let saved = self.snapshot.find(id).and_then(|t| t.link.clone());
         let Some(link) = typed.filter(|l| !l.is_empty()).or(saved) else {
             return;
@@ -395,7 +450,7 @@ impl TasksView {
                     .filter(|r| r.id == task.id)
                     .map(|r| r.input.clone()),
             )
-            .details(self.details.get(&task.id).cloned())
+            .details(self.details.get(&task.id).map(|e| e.details.clone()))
     }
 
     fn render_today(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -473,6 +528,26 @@ impl TasksView {
                         )
                     })
             }))
+            .when(!self.snapshot.later.is_empty(), |d| {
+                d.child(
+                    v_flex()
+                        .child(
+                            div()
+                                .py_1()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .border_b_1()
+                                .border_color(cx.theme().border)
+                                .child("Later"),
+                        )
+                        .children(
+                            self.snapshot
+                                .later
+                                .iter()
+                                .map(|t| self.row(t, cx).show_date(true)),
+                        ),
+                )
+            })
     }
 }
 
@@ -552,6 +627,22 @@ impl TasksView {
             .unwrap_or_default()
     }
 
+    pub fn later_titles(&self) -> Vec<String> {
+        Self::titles(&self.snapshot.later)
+    }
+
+    pub fn picker(&self, id: TaskId) -> Option<Entity<DatePickerState>> {
+        self.details.get(&id).map(|e| e.details.day.clone())
+    }
+
+    pub fn renaming(&self) -> bool {
+        self.rename.is_some()
+    }
+
+    pub fn error_text(&self) -> Option<SharedString> {
+        self.error.clone()
+    }
+
     pub fn open_badges(&self) -> Vec<Option<SharedString>> {
         self.snapshot
             .open
@@ -570,97 +661,12 @@ impl TasksView {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use std::cell::RefCell;
-    use std::path::PathBuf;
-    use std::rc::Rc;
-    use std::sync::Arc;
-
-    use daymark_core::FakeClock;
+mod tests {
     use gpui::{Entity, TestAppContext, VisualTestContext};
-    use gpui_component::Root;
     use jiff::ToSpan;
 
     use super::*;
-    use crate::engine::testutil::{harness_no_github, Harness, DAY1};
-    use crate::runtime::Rt;
-    use crate::ui::{Problems, SystemHooks, UiDeps, UiFuture};
-
-    /// Records hotkey and autostart calls and answers with preset results.
-    #[derive(Default)]
-    pub struct FakeHooks {
-        pub hotkeys: RefCell<Vec<String>>,
-        pub hotkey_result: RefCell<Option<String>>,
-        pub autostart: RefCell<Vec<bool>>,
-    }
-
-    impl SystemHooks for FakeHooks {
-        fn set_hotkey(&self, hotkey: &str, _: &mut gpui::App) -> UiFuture<Result<(), String>> {
-            self.hotkeys.borrow_mut().push(hotkey.to_string());
-            let result = match self.hotkey_result.borrow().clone() {
-                Some(e) => Err(e),
-                None => Ok(()),
-            };
-            Box::pin(async move { result })
-        }
-
-        fn set_autostart(&self, enabled: bool, _: &mut gpui::App) -> UiFuture<Result<(), String>> {
-            self.autostart.borrow_mut().push(enabled);
-            Box::pin(async { Ok(()) })
-        }
-    }
-
-    /// An engine (no GitHub) with an inline runtime, and the deps the views take.
-    pub struct Setup {
-        pub deps: UiDeps,
-        pub clock: Arc<FakeClock>,
-        pub hooks: Rc<FakeHooks>,
-        /// Keeps the temp store alive for the test.
-        pub _dir: tempfile::TempDir,
-    }
-
-    pub fn setup(cx: &mut TestAppContext, settings_path: Option<PathBuf>) -> Setup {
-        cx.update(gpui_component::init);
-        let Harness {
-            engine,
-            clock,
-            settings,
-            _dir: dir,
-            ..
-        } = harness_no_github(DAY1);
-        let hooks = Rc::new(FakeHooks::default());
-        let problems = cx.update(|cx| cx.new(|_| Problems::default()));
-        let deps = UiDeps {
-            engine: Arc::new(engine),
-            rt: Rt::inline(),
-            settings,
-            settings_path: settings_path.unwrap_or_else(|| dir.path().join("settings.toml")),
-            hooks: hooks.clone(),
-            problems,
-        };
-        Setup {
-            deps,
-            clock,
-            hooks,
-            _dir: dir,
-        }
-    }
-
-    /// Opens `build`'s view in a test window wrapped in `Root`, as the app does.
-    pub fn open<V: Render>(
-        cx: &mut TestAppContext,
-        build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
-    ) -> (Entity<V>, &mut VisualTestContext) {
-        let slot = Rc::new(RefCell::new(None));
-        let out = slot.clone();
-        let (_, vcx) = cx.add_window_view(move |window, cx| {
-            let view = cx.new(|cx| build(window, cx));
-            *out.borrow_mut() = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let view = slot.borrow_mut().take().expect("view built");
-        (view, vcx)
-    }
+    use crate::ui::test_support::{center, draw, open, setup, Setup};
 
     fn open_tasks<'a>(
         cx: &'a mut TestAppContext,
@@ -802,17 +808,6 @@ pub(crate) mod tests {
         assert_eq!(stored.link.as_deref(), Some("https://x.test"));
     }
 
-    /// Lays the window out and paints it, recording the rows' bounds.
-    fn draw(cx: &mut VisualTestContext) {
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-    }
-
-    fn center(cx: &mut VisualTestContext, selector: &'static str) -> gpui::Point<gpui::Pixels> {
-        cx.debug_bounds(selector)
-            .unwrap_or_else(|| panic!("{selector} not drawn"))
-            .center()
-    }
-
     #[gpui::test]
     async fn mouse_drag_and_checkbox_click(cx: &mut TestAppContext) {
         use gpui::{point, px, Modifiers, MouseButton};
@@ -844,6 +839,89 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert_eq!(view.read_with(cx, |v, _| v.open_titles()), ["C", "B"]);
         assert_eq!(view.read_with(cx, |v, _| v.done_titles()), ["A"]);
+    }
+
+    #[gpui::test]
+    async fn mouse_drag_down_takes_the_lower_place(cx: &mut TestAppContext) {
+        use gpui::{point, px, Modifiers, MouseButton};
+        let s = setup(cx, None);
+        let today = s.deps.engine.today();
+        for title in ["A", "B", "C"] {
+            s.deps.engine.add_task(title, today).unwrap();
+        }
+        let (view, cx) = open_tasks(cx, &s);
+        draw(cx);
+
+        // Drag A down onto C.
+        let (from, to) = (center(cx, "row-A"), center(cx, "row-C"));
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(
+            point(from.x, from.y + px(8.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.open_titles()), ["B", "C", "A"]);
+    }
+
+    #[gpui::test]
+    async fn escape_cancels_rename(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let e = &s.deps.engine;
+        let t = e.add_task("Old", e.today()).unwrap();
+        let (view, cx) = open_tasks(cx, &s);
+        cx.update(|window, cx| view.update(cx, |v, cx| v.start_rename(t.id, window, cx)));
+        assert!(view.read_with(cx, |v, _| v.renaming()));
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("New");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!view.read_with(cx, |v, _| v.renaming()));
+        assert_eq!(e.tasks_on(e.today()).unwrap()[0].title, "Old");
+        assert_eq!(view.read_with(cx, |v, _| v.open_titles()), ["Old"]);
+    }
+
+    #[gpui::test]
+    async fn picking_a_day_past_the_week_lists_it_under_later(cx: &mut TestAppContext) {
+        use gpui_component::date_picker::DateTime as PickedDateTime;
+        let s = setup(cx, None);
+        let e = &s.deps.engine;
+        let today = e.today();
+        let t = e.add_task("Renew passport", today).unwrap();
+        let (view, cx) = open_tasks(cx, &s);
+
+        // "Pick day..." opens the details, where the date picker is.
+        cx.update(|window, cx| view.update(cx, |v, cx| v.pick_day(t.id, window, cx)));
+        let picker = view
+            .read_with(cx, |v, _| v.picker(t.id))
+            .expect("details open with a picker");
+        let far = today.checked_add(30.days()).unwrap();
+        // What a click on a calendar day emits.
+        picker.update(cx, |_, cx| {
+            cx.emit(DatePickerEvent::Change(PickedDateTime::from(
+                far.at(0, 0, 0, 0),
+            )))
+        });
+        cx.run_until_parked();
+
+        assert!(view.read_with(cx, |v, _| v.open_titles()).is_empty());
+        assert_eq!(e.tasks_on(far).unwrap()[0].title, "Renew passport");
+        assert_eq!(
+            view.read_with(cx, |v, _| v.later_titles()),
+            ["Renew passport"]
+        );
+        view.update(cx, |v, cx| v.set_mode(TasksMode::Upcoming, cx));
+        draw(cx);
+        assert!(cx.debug_bounds("row-Renew passport").is_some());
+
+        // A past day is refused.
+        let yesterday = today.checked_sub(1.day()).unwrap();
+        view.update(cx, |v, cx| v.move_to_day(t.id, yesterday, cx));
+        cx.run_until_parked();
+        assert_eq!(e.tasks_on(far).unwrap().len(), 1);
+        assert!(view.read_with(cx, |v, _| v.error_text()).is_some());
     }
 
     #[gpui::test]

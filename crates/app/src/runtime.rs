@@ -8,8 +8,11 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::runtime::Handle;
+use tokio::sync::Notify;
 
 /// A handle to the tokio runtime the app's async work runs on.
 #[derive(Clone, Debug)]
@@ -89,6 +92,16 @@ impl Rt {
     }
 }
 
+/// Sleeps for `wait`, or until `wake` is notified, whichever comes first. Returns whether it
+/// was woken. A notification sent while nobody waits is kept, so it ends the next wait at once.
+/// Needs the tokio time driver: run it through [`Rt::run`].
+pub async fn wait_or_wake(wait: Duration, wake: Arc<Notify>) -> bool {
+    tokio::select! {
+        () = tokio::time::sleep(wait) => false,
+        () = wake.notified() => true,
+    }
+}
+
 /// A task handed to [`Rt::run`] panicked or was dropped before finishing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("a background task failed (it panicked or the runtime stopped)")]
@@ -99,6 +112,32 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_or_wake_sleeps_the_full_wait() {
+        let wake = Arc::new(Notify::new());
+        let start = tokio::time::Instant::now();
+        assert!(!wait_or_wake(Duration::from_secs(300), wake).await);
+        assert_eq!(start.elapsed(), Duration::from_secs(300));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_or_wake_ends_early_when_notified() {
+        let wake = Arc::new(Notify::new());
+        let start = tokio::time::Instant::now();
+        let waker = wake.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            waker.notify_one();
+        });
+        assert!(wait_or_wake(Duration::from_secs(300), wake.clone()).await);
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+
+        // A notification sent before the wait ends the next wait at once.
+        wake.notify_one();
+        assert!(wait_or_wake(Duration::from_secs(300), wake).await);
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+    }
 
     #[test]
     fn run_bridges_to_another_executor() {
