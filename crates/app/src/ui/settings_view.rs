@@ -1,0 +1,557 @@
+//! A minimal Settings view: edits `Settings`, saves `settings.toml` and applies the change live.
+//!
+//! Saving:
+//! 1. Reads and validates the form. Nothing changes if it is invalid.
+//! 2. A changed hotkey goes to the shell thread first. If it fails (including "busy"), the old
+//!    hotkey is kept in the file and in the form, and the reason is shown.
+//! 3. On the first save after a malformed `settings.toml`, that file is copied to
+//!    `settings.toml.bak`, so hand edits are never lost. A failed copy aborts the save.
+//! 4. Writes the file atomically, then updates the engine's settings (day start, poll interval,
+//!    watched repos apply from the next tick or refresh).
+//! 5. A changed autostart flag goes to the registry (skipped in debug builds).
+
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
+use daymark_core::{Settings, WatchedRepo};
+use gpui::{div, prelude::*, Context, Entity, SharedString, Subscription, Window};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_component::switch::Switch;
+use gpui_component::{h_flex, v_flex, ActiveTheme as _, Disableable as _};
+
+use super::UiDeps;
+use crate::settings_file::{backup_settings, save_settings};
+use crate::shell::HOTKEY_BUSY;
+
+/// One line of the watched-repos box: `owner/name[@branch][: workflow, workflow]`.
+pub fn format_watched(w: &WatchedRepo) -> String {
+    let mut line = w.repo.clone();
+    if let Some(branch) = &w.branch {
+        line.push('@');
+        line.push_str(branch);
+    }
+    if !w.workflows.is_empty() {
+        line.push_str(": ");
+        line.push_str(&w.workflows.join(", "));
+    }
+    line
+}
+
+/// Parses one line written by [`format_watched`]. Repo names cannot hold `@` or `:` and git
+/// branch names cannot hold `:`, so the separators are unambiguous.
+pub fn parse_watched(line: &str) -> Result<WatchedRepo, String> {
+    let (head, workflows) = match line.split_once(':') {
+        Some((head, rest)) => (head, rest),
+        None => (line, ""),
+    };
+    let (repo, branch) = match head.split_once('@') {
+        Some((repo, branch)) => (repo.trim(), Some(branch.trim())),
+        None => (head.trim(), None),
+    };
+    if branch == Some("") {
+        return Err(format!("`{line}`: the branch after @ is empty"));
+    }
+    Ok(WatchedRepo {
+        repo: repo.to_string(),
+        workflows: workflows
+            .split(',')
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(str::to_string)
+            .collect(),
+        branch: branch.map(str::to_string),
+    })
+}
+
+/// Emitted after settings were saved and applied, so views can re-read (the app day may move).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsSaved;
+
+/// What the last save said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Note {
+    Info(String),
+    Error(String),
+}
+
+/// The Settings view.
+pub struct SettingsView {
+    deps: UiDeps,
+    /// The settings in effect (the last saved ones).
+    current: Settings,
+    hotkey: Entity<InputState>,
+    day_start: Entity<InputState>,
+    poll: Entity<InputState>,
+    watched: Entity<TextareaState>,
+    autostart: bool,
+    saving: bool,
+    notes: Vec<Note>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SettingsView {
+    /// Creates the form from the settings in effect.
+    pub fn new(deps: UiDeps, window: &mut Window, cx: &mut Context<Self>) -> SettingsView {
+        let current = deps
+            .settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut text =
+            |value: String| cx.new(|cx| InputState::new(window, cx).default_value(value));
+        let hotkey = text(current.hotkey.clone());
+        let day_start = text(current.day_start_hour.to_string());
+        let poll = text(current.poll_interval_secs.to_string());
+        let lines: Vec<String> = current.watched.iter().map(format_watched).collect();
+        let watched = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(4)
+                .placeholder("owner/name@branch: ci.yml, release.yml")
+                .default_value(lines.join("\n"))
+        });
+        let observe = cx.observe(&deps.problems, |_, _, cx| cx.notify());
+        SettingsView {
+            deps,
+            autostart: current.autostart,
+            current,
+            hotkey,
+            day_start,
+            poll,
+            watched,
+            saving: false,
+            notes: Vec::new(),
+            _subscriptions: vec![observe],
+        }
+    }
+
+    /// The settings the form describes, validated.
+    fn read_form(&self, cx: &Context<Self>) -> Result<Settings, String> {
+        let value = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
+        let day_start_hour = value(&self.day_start)
+            .parse::<u8>()
+            .map_err(|_| "Day starts at: enter an hour from 0 to 23".to_string())?;
+        let poll_interval_secs = value(&self.poll)
+            .parse::<u64>()
+            .map_err(|_| "Poll interval: enter a number of seconds".to_string())?;
+        let watched = self
+            .watched
+            .read(cx)
+            .value()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(parse_watched)
+            .collect::<Result<Vec<_>, _>>()?;
+        let hotkey = value(&self.hotkey);
+        if hotkey.is_empty() {
+            return Err("Hotkey: enter a combination such as Ctrl+Alt+Space".into());
+        }
+        let settings = Settings {
+            day_start_hour,
+            hotkey,
+            poll_interval_secs,
+            autostart: self.autostart,
+            watched,
+        };
+        // The same validation as loading the file.
+        Settings::from_toml(&settings.to_toml()).map_err(|e| e.to_string())
+    }
+
+    /// Saves and applies the form.
+    pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        let mut new = match self.read_form(cx) {
+            Ok(settings) => settings,
+            Err(e) => {
+                self.notes = vec![Note::Error(e)];
+                cx.notify();
+                return;
+            }
+        };
+        let old = self.current.clone();
+        let hotkey_request =
+            (new.hotkey != old.hotkey).then(|| self.deps.hooks.set_hotkey(&new.hotkey, cx));
+        let back_up = self.deps.problems.read(cx).settings.is_some();
+        let UiDeps {
+            rt,
+            hooks,
+            settings_path: path,
+            settings: shared,
+            problems,
+            ..
+        } = self.deps.clone();
+        self.saving = true;
+        self.notes.clear();
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let mut notes = Vec::new();
+            let mut hotkey_changed = false;
+            if let Some(request) = hotkey_request {
+                match request.await {
+                    Ok(()) => {
+                        hotkey_changed = true;
+                        notes.push(Note::Info(format!("Hotkey is now {}.", new.hotkey)));
+                    }
+                    Err(e) => {
+                        tracing::warn!("hotkey {} not applied: {e}", new.hotkey);
+                        notes.push(Note::Error(hotkey_failure(&new.hotkey, &old.hotkey, &e)));
+                        // Never persist a hotkey the shell did not confirm.
+                        new.hotkey = old.hotkey.clone();
+                    }
+                }
+            }
+
+            let to_save = new.clone();
+            let persisted = rt
+                .run(async move { persist(&path, &to_save, back_up, &shared) })
+                .await
+                .unwrap_or_else(|e| Err(format!("Not saved: {e}")));
+            let saved = match persisted {
+                Ok(backup) => {
+                    tracing::info!("settings saved");
+                    notes.push(Note::Info("Saved. Changes apply now.".into()));
+                    if let Some(bak) = backup {
+                        notes.push(Note::Info(format!(
+                            "Your previous settings.toml was copied to {}.",
+                            bak.display()
+                        )));
+                    }
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!("{e}");
+                    notes.push(Note::Error(e));
+                    false
+                }
+            };
+
+            if saved && new.autostart != old.autostart {
+                let request = cx.update(|_, cx| hooks.set_autostart(new.autostart, cx));
+                if let Ok(request) = request {
+                    if let Err(e) = request.await {
+                        tracing::warn!("{e}");
+                        notes.push(Note::Error(format!("Start with Windows not changed: {e}")));
+                    }
+                }
+            }
+
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.saving = false;
+                if saved {
+                    this.current = new.clone();
+                } else if hotkey_changed {
+                    // Registered but not written: it is still the hotkey in effect.
+                    this.current.hotkey = new.hotkey.clone();
+                }
+                let effective = this.current.hotkey.clone();
+                this.hotkey
+                    .update(cx, |i, cx| i.set_value(effective, window, cx));
+                problems.update(cx, |p, cx| {
+                    if saved && back_up {
+                        p.settings = None;
+                    }
+                    if hotkey_changed {
+                        p.hotkey = None;
+                    }
+                    cx.notify();
+                });
+                this.notes = notes;
+                if saved {
+                    cx.emit(SettingsSaved);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_field(
+        &self,
+        label: &'static str,
+        input: &Entity<InputState>,
+        hint: Option<(SharedString, bool)>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let (muted, danger) = (cx.theme().muted_foreground, cx.theme().danger);
+        v_flex()
+            .gap_1()
+            .child(div().text_sm().child(label))
+            .child(div().max_w(gpui::px(320.)).child(Input::new(input)))
+            .children(hint.map(|(text, is_error)| {
+                div()
+                    .text_xs()
+                    .text_color(if is_error { danger } else { muted })
+                    .child(text)
+            }))
+    }
+}
+
+impl gpui::EventEmitter<SettingsSaved> for SettingsView {}
+
+impl Render for SettingsView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let problems = self.deps.problems.read(cx).clone();
+        let theme = cx.theme();
+        let (muted, danger, success) = (theme.muted_foreground, theme.danger, theme.success);
+        let hotkey_hint = match &problems.hotkey {
+            Some(e) => (format!("Not active: {e}").into(), true),
+            None => (format!("Active: {}", self.current.hotkey).into(), false),
+        };
+        div()
+            .id("settings-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                v_flex()
+                    .max_w(gpui::px(760.))
+                    .p_6()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Settings"),
+                    )
+                    .children(problems.settings.as_ref().map(|e| {
+                        div().text_sm().text_color(danger).child(format!(
+                            "settings.toml was not used: {e}. Daymark is running on the defaults. \
+                             Saving here first copies your file to settings.toml.bak."
+                        ))
+                    }))
+                    .children(problems.github.as_ref().map(|e| {
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(format!("GitHub is not connected: {e}"))
+                    }))
+                    .children(problems.logging.as_ref().map(|e| {
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(format!("Logging is off: {e}"))
+                    }))
+                    .child(self.render_field(
+                        "Quick-capture hotkey",
+                        &self.hotkey,
+                        Some(hotkey_hint),
+                        cx,
+                    ))
+                    .child(self.render_field(
+                        "Day starts at (hour, 0-23)",
+                        &self.day_start,
+                        Some(("Tasks roll over to the new day at this hour.".into(), false)),
+                        cx,
+                    ))
+                    .child(self.render_field(
+                        "GitHub poll interval (seconds, at least 60)",
+                        &self.poll,
+                        None,
+                        cx,
+                    ))
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_sm().child("Watched repositories"))
+                            .child(Textarea::new(&self.watched))
+                            .child(div().text_xs().text_color(muted).child(
+                                "One per line: owner/name, optionally @branch and \
+                                 : workflow files (for example acme/api@main: ci.yml).",
+                            )),
+                    )
+                    .child(
+                        Switch::new("autostart")
+                            .checked(self.autostart)
+                            .label("Start with Windows")
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.autostart = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        h_flex().gap_3().child(
+                            Button::new("save-settings")
+                                .label(if self.saving { "Saving..." } else { "Save" })
+                                .primary()
+                                .disabled(self.saving)
+                                .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+                        ),
+                    )
+                    .children(self.notes.iter().map(|note| match note {
+                        Note::Info(text) => div().text_sm().text_color(success).child(text.clone()),
+                        Note::Error(text) => div().text_sm().text_color(danger).child(text.clone()),
+                    })),
+            )
+    }
+}
+
+/// Copies the malformed file to `.bak` if asked, saves `new`, then applies it to the engine.
+/// Returns where the backup went, if one was made.
+fn persist(
+    path: &std::path::Path,
+    new: &Settings,
+    back_up: bool,
+    shared: &Arc<RwLock<Settings>>,
+) -> Result<Option<PathBuf>, String> {
+    let backup = if back_up {
+        backup_settings(path).map_err(|e| {
+            format!("Not saved: could not back up settings.toml to settings.toml.bak ({e})")
+        })?
+    } else {
+        None
+    };
+    save_settings(path, new)
+        .map_err(|e| format!("Not saved: could not write settings.toml ({e})"))?;
+    *shared.write().unwrap_or_else(|e| e.into_inner()) = new.clone();
+    Ok(backup)
+}
+
+/// The message for a hotkey that did not change.
+fn hotkey_failure(wanted: &str, kept: &str, error: &str) -> String {
+    if error == HOTKEY_BUSY {
+        format!(
+            "Hotkey not confirmed: the tray was busy. It may still switch to {wanted} in a \
+             moment, but {kept} stays saved. Close the tray menu and try again."
+        )
+    } else {
+        format!("Hotkey not changed: {error}. {kept} stays saved.")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use daymark_core::SettingsError;
+    use gpui::TestAppContext;
+    use jiff::ToSpan;
+
+    use super::*;
+    use crate::settings_file::load_settings;
+    use crate::ui::tasks_view::tests::{open, setup};
+
+    fn set(input: &Entity<InputState>, value: &str, cx: &mut gpui::VisualTestContext) {
+        let value = value.to_string();
+        cx.update(|window, cx| input.update(cx, |i, cx| i.set_value(value, window, cx)));
+    }
+
+    #[test]
+    fn watched_lines_round_trip() {
+        let cases = [
+            WatchedRepo {
+                repo: "acme/api".into(),
+                workflows: vec!["ci.yml".into(), "release.yml".into()],
+                branch: Some("release/2.x".into()),
+            },
+            WatchedRepo {
+                repo: "acme/web".into(),
+                workflows: vec![],
+                branch: None,
+            },
+            WatchedRepo {
+                repo: "acme/cli".into(),
+                workflows: vec!["build.yml".into()],
+                branch: None,
+            },
+        ];
+        for w in cases {
+            assert_eq!(parse_watched(&format_watched(&w)).unwrap(), w);
+        }
+        assert!(parse_watched("acme/api@: ci.yml").is_err());
+    }
+
+    #[gpui::test]
+    async fn save_after_malformed_load_backs_up_file(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "day_start_hour = = 3").unwrap();
+        let loaded = load_settings(&path);
+        assert!(matches!(loaded.error, Some(SettingsError::Parse(_))));
+
+        let s = setup(cx, Some(path.clone()));
+        let error = loaded.error.map(|e| e.to_string());
+        s.deps.problems.update(cx, |p, _| p.settings = error);
+        let deps = s.deps.clone();
+        let (view, cx) = open(cx, move |window, cx| SettingsView::new(deps, window, cx));
+
+        let day_start = view.read_with(cx, |v, _| v.day_start.clone());
+        set(&day_start, "5", cx);
+        cx.update(|window, cx| view.update(cx, |v, cx| v.save(window, cx)));
+        cx.run_until_parked();
+
+        let bak = dir.path().join("settings.toml.bak");
+        assert_eq!(std::fs::read(&bak).unwrap(), b"day_start_hour = = 3");
+        let saved = load_settings(&path);
+        assert_eq!(saved.error, None);
+        assert_eq!(saved.settings.day_start_hour, 5);
+        assert_eq!(s.deps.settings.read().unwrap().day_start_hour, 5);
+        assert_eq!(
+            s.deps.problems.read_with(cx, |p, _| p.settings.clone()),
+            None
+        );
+
+        // A later save leaves the backup of the hand-edited file alone.
+        set(&day_start, "6", cx);
+        cx.update(|window, cx| view.update(cx, |v, cx| v.save(window, cx)));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read(&bak).unwrap(), b"day_start_hour = = 3");
+        assert_eq!(load_settings(&path).settings.day_start_hour, 6);
+    }
+
+    #[gpui::test]
+    async fn changing_day_start_applies_to_next_tick(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let engine = s.deps.engine.clone();
+        // 03:30 on day 2 is still day 1 under the default 04:00 start.
+        s.clock
+            .set("2026-03-03T03:30:00+03:30[Asia/Tehran]".parse().unwrap());
+        let day1 = engine.today();
+        let task = engine.add_task("Review PR", day1).unwrap();
+        engine.tick().await.unwrap();
+        assert_eq!(engine.tasks_on(day1).unwrap().len(), 1);
+
+        let deps = s.deps.clone();
+        let (view, cx) = open(cx, move |window, cx| SettingsView::new(deps, window, cx));
+        let day_start = view.read_with(cx, |v, _| v.day_start.clone());
+        set(&day_start, "3", cx);
+        cx.update(|window, cx| view.update(cx, |v, cx| v.save(window, cx)));
+        cx.run_until_parked();
+
+        let day2 = day1.checked_add(1.day()).unwrap();
+        assert_eq!(engine.today(), day2);
+        engine.tick().await.unwrap();
+        let moved = engine.tasks_on(day2).unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_eq!((moved[0].id, moved[0].carried_over), (task.id, 1));
+        assert!(s.hooks.hotkeys.borrow().is_empty(), "hotkey unchanged");
+    }
+
+    #[gpui::test]
+    async fn failed_hotkey_is_not_saved(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        *s.hooks.hotkey_result.borrow_mut() = Some(HOTKEY_BUSY.to_string());
+        let deps = s.deps.clone();
+        let (view, cx) = open(cx, move |window, cx| SettingsView::new(deps, window, cx));
+        let (hotkey, day_start) =
+            view.read_with(cx, |v, _| (v.hotkey.clone(), v.day_start.clone()));
+        set(&hotkey, "Ctrl+Alt+Shift+F12", cx);
+        set(&day_start, "6", cx);
+        cx.update(|window, cx| view.update(cx, |v, cx| v.save(window, cx)));
+        cx.run_until_parked();
+
+        assert_eq!(*s.hooks.hotkeys.borrow(), ["Ctrl+Alt+Shift+F12"]);
+        let saved = load_settings(&s.deps.settings_path).settings;
+        assert_eq!(saved.hotkey, "Ctrl+Alt+Space");
+        assert_eq!(saved.day_start_hour, 6, "the other fields are still saved");
+        assert_eq!(s.deps.settings.read().unwrap().hotkey, "Ctrl+Alt+Space");
+        assert_eq!(hotkey.read_with(cx, |i, _| i.value()), "Ctrl+Alt+Space");
+        let notes = view.read_with(cx, |v, _| v.notes.clone());
+        assert!(
+            notes
+                .iter()
+                .any(|n| matches!(n, Note::Error(t) if t.contains("try again"))),
+            "{notes:?}"
+        );
+    }
+}

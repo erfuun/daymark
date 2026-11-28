@@ -95,11 +95,18 @@ and let the user choose another combo.
   called. Make the runtime handle (`Rt`) swappable: tokio in production, an
   inline or GPUI-executor implementation in tests.
 
+`Rt` does this: `Rt::run` returns a boxed future, and the test-only
+`Rt::inline()` runs the work on whichever executor awaits it. The UI tests use
+it with an engine that has no GitHub source, because the merged-PR lookup's
+`tokio::time::timeout` needs a real runtime.
+
 ## Startup
 
 `main.rs` runs, in order: single instance, paths, logging, settings, store,
 tokio runtime, engine (without GitHub), shell thread, then the GPUI app with
-the main window. A failure to find the folders, open the store (for example
+the main window. Problems found on the way (the settings file not used, the
+hotkey not registered, the log file not opened, and later GitHub not
+connected) go into a shared `Problems` entity that the main window shows. A failure to find the folders, open the store (for example
 `Locked` or `NewerSchema`) or create the tray shows a small error window and
 exits. Once the UI is up, a GPUI task builds `GitHubClient` on the runtime's
 blocking pool (giving up after 20 s); on failure the `GhError` is kept for
@@ -139,12 +146,14 @@ app without a hotkey. Either way the reason is kept in app state for the
 Settings view, and the tray tooltip gets a second line, "No hotkey active".
 The shell thread composes the tooltip from the text the UI sets and the hotkey
 state, so later `set_tooltip` calls cannot drop that note.
-`set_tooltip` and `set_hotkey` queue a command and post a `WM_APP` thread
+`set_tooltip` and `request_hotkey` queue a command and post a `WM_APP` thread
 message to wake the loop. The loop drains the queue after every message, since
-the tray menu's modal loop drops thread messages. `set_hotkey` waits at most
-2 s for the answer (otherwise `Err("shell thread busy")`), so the UI thread
-never blocks without a bound. It registers the new combo before
-unregistering the old one, so a failure keeps the old hotkey. On Quit the UI
+the tray menu's modal loop drops thread messages. `request_hotkey` returns a
+`HotkeyReply` at once; `HotkeyReply::wait` blocks for at most 2 s (otherwise
+`Err("shell thread busy")`, though the change may still land later), and the
+app only calls it on the runtime's blocking pool, never on the UI thread. The
+shell thread registers the new combo before unregistering the old one, so a
+failure keeps the old hotkey. On Quit the UI
 calls `ShellHandle::shutdown`, which posts `WM_QUIT` and joins the thread, so
 the tray icon is gone before `cx.quit()`.
 
@@ -187,6 +196,60 @@ resource at the `SM_CXSMICON` size, so Windows picks the DPI-matched entry
 monitor DPI aware through gpui's manifest, so the metric is real. If the
 resource cannot be loaded (some test builds), it falls back to `tray-16.png`
 up to 24 px and `tray-32.png` above.
+
+## Main window
+
+`crates/app/src/ui/` holds the views. `MainWindow` is the window's root view
+(inside gpui-component's `Root`): a sidebar with Today, Upcoming, Board,
+Briefings and Settings, and the chosen section beside it
+(`MainWindow::show_section(Section)`). Board and Briefings are placeholders
+until their views exist; Board also shows the GitHub error, if any.
+
+- **No engine calls on the UI thread.** Every read and write goes through
+  `Rt::run`. `TasksView` runs each change as "mutate, then read a fresh
+  snapshot" in one round trip, under a `tokio::sync::Mutex` that also numbers
+  the round trips. The snapshot from a later round trip reflects every earlier
+  change, and an older snapshot never replaces a newer one on screen. An
+  `Err(TaskFailed)` or engine error is logged and shown as a line above the
+  list; the app carries on.
+- **Re-reads.** The lists re-read after each change, after each day tick (the
+  tick loop in `main.rs` calls `MainWindow::reload_tasks`) and after a
+  Settings save (the day start can move today).
+- **Today** lists today's `Open` tasks in store position order, with an add
+  field on top and a collapsible Done today (`Done` tasks) below. `Dropped`
+  tasks are hidden everywhere. **Upcoming** lists the next 7 days under day
+  headers, with `Open` and `Done` tasks.
+- **Rows** (`task_row.rs`) are rebuilt every frame and hold no state. The
+  rename, notes and link editors live in `TasksView`, keyed by task id.
+  Renaming keeps notes and link, and saving notes and link keeps the title,
+  since `edit_task` writes all three. Only `http` and `https` links are handed
+  to the shell.
+- **Reorder** uses GPUI's own drag and drop (`on_drag`, `drag_over`,
+  `on_drop`). Dropping a row on another row calls
+  `move_task(id, target.day, target.position)` with the target's store
+  position (which counts hidden done and dropped tasks), so the row lands
+  beside its target. Dropping on an Upcoming day header moves the task to the
+  end of that day. The row menu (gpui-component `DropdownMenu`) has Move to
+  tomorrow, Pick day (today and the next 7 days, minus the day the task is on)
+  and Drop.
+- **Settings** (`settings_view.rs`) edits every `Settings` field. Watched
+  repos are one per line as `owner/name[@branch][: workflow, workflow]`, which
+  round-trips all three fields. Saving validates the form the same way loading
+  does, then: a changed hotkey goes to the shell thread first, and on any error
+  (including "busy") the old hotkey stays in the file and the form and the
+  reason is shown; on the first save after a malformed `settings.toml`, that
+  file is copied to `settings.toml.bak` (a failed copy aborts the save); the
+  file is written atomically; the shared `RwLock<Settings>` is updated, so the
+  day start applies from the next tick and the poll interval and watched repos
+  from the next refresh; a changed autostart flag goes to `set_autostart`
+  (debug builds skip it and say so). Hotkey and autostart go through a
+  `SystemHooks` trait, so tests use a fake.
+- **Theme.** `apply_theme` follows the Windows light/dark setting
+  (`Theme::sync_system_appearance`) and re-runs on every appearance change.
+  The brand accent `#FE8604` is the primary colour (buttons, switches, focus
+  ring, active sidebar item) in both modes, with navy `#010614` text on it;
+  the dark mode background uses `#0A0E1C` and the sidebar navy. Switching mode
+  reloads the stock theme, so the overrides are applied again afterwards.
 
 ## Files on disk
 

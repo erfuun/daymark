@@ -5,7 +5,7 @@
 // Autostart is registered only in release builds.
 #[cfg_attr(debug_assertions, allow(dead_code))]
 mod autostart;
-// Task operations, wrap-up and briefing history are consumed by the UI tasks that follow.
+// Wrap-up and briefing history are consumed by the briefing views that follow.
 #[allow(dead_code)]
 mod engine;
 mod logging;
@@ -14,15 +14,17 @@ mod runtime;
 mod settings_file;
 mod shell;
 mod single_instance;
+mod ui;
 
+use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use daymark_core::{Settings, SettingsError, SystemClock};
+use daymark_core::{Settings, SystemClock};
 use daymark_github::{GhError, GitHubClient, GitHubSource, SystemRunner};
 use daymark_store::{Store, StoreError};
 use gpui::{
-    div, prelude::*, px, size, App, AsyncApp, Bounds, Global, QuitMode, SharedString,
+    div, prelude::*, px, size, App, AsyncApp, Bounds, Entity, Global, QuitMode, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
 };
 use gpui_component::{button::Button, v_flex, Root};
@@ -37,6 +39,7 @@ use crate::paths::AppPaths;
 use crate::runtime::Rt;
 use crate::settings_file::{load_settings, LoadedSettings};
 use crate::shell::{spawn_shell, ShellEvent, ShellHandle};
+use crate::ui::{MainWindow, Problems, SystemHooks, UiDeps, UiFuture};
 
 const APP_TITLE: &str = "Daymark Desktop";
 /// How often the engine checks for a new app day.
@@ -50,17 +53,14 @@ struct AppState {
     rt: Rt,
     /// The settings in effect, shared with the engine.
     settings: Arc<RwLock<Settings>>,
-    #[allow(dead_code)]
     paths: AppPaths,
-    /// Why `settings.toml` was not used, if it was not.
-    settings_error: Option<SettingsError>,
-    /// Why the configured hotkey is not active, if it is not.
-    hotkey_error: Option<String>,
-    /// Why GitHub is not connected, for the setup screen.
-    gh_error: Option<GhError>,
+    /// Startup problems (settings file, hotkey, GitHub, logging), shown in the main window.
+    problems: Entity<Problems>,
     /// `None` once shut down for quitting.
     shell: Option<ShellHandle>,
     main_window: Option<WindowHandle<Root>>,
+    /// The main window's root view, once the window exists.
+    main_view: Option<Entity<MainWindow>>,
 }
 
 impl Global for AppState {}
@@ -81,7 +81,10 @@ fn main() {
         return fatal(format!("Could not create the app folders: {e}"));
     }
     // Kept until exit so buffered log lines are flushed.
-    let _log_guard = logging::init(&paths.logs).ok();
+    let (_log_guard, log_error) = match logging::init(&paths.logs) {
+        Ok(guard) => (Some(guard), None),
+        Err(e) => (None, Some(e)),
+    };
     tracing::info!("Daymark Desktop {} starting", env!("CARGO_PKG_VERSION"));
 
     let LoadedSettings {
@@ -135,16 +138,11 @@ fn main() {
         tracing::warn!("{e}");
     }
 
-    let state = AppState {
-        engine,
-        rt,
-        settings,
-        paths,
-        settings_error,
-        hotkey_error,
-        gh_error: None,
-        shell: Some(shell),
-        main_window: None,
+    let problems = Problems {
+        settings: settings_error.map(|e| e.to_string()),
+        hotkey: hotkey_error,
+        github: None,
+        logging: log_error,
     };
 
     gpui_platform::application()
@@ -152,7 +150,17 @@ fn main() {
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             gpui_component::init(cx);
-            cx.set_global(state);
+            let problems = cx.new(|_| problems);
+            cx.set_global(AppState {
+                engine,
+                rt,
+                settings,
+                paths,
+                problems,
+                shell: Some(shell),
+                main_window: None,
+                main_view: None,
+            });
             if start_hidden {
                 tracing::info!("started at login; staying in the tray");
             } else {
@@ -226,8 +234,11 @@ fn start_engine(cx: &mut App) {
             Err(e) => {
                 tracing::warn!("GitHub not connected: {e}");
                 cx.update(|cx| {
-                    cx.global_mut::<AppState>().gh_error = Some(e);
-                    cx.refresh_windows();
+                    let problems = cx.global::<AppState>().problems.clone();
+                    problems.update(cx, |p, cx| {
+                        p.github = Some(e.to_string());
+                        cx.notify();
+                    });
                 });
             }
         }
@@ -242,6 +253,12 @@ fn start_engine(cx: &mut App) {
                 Ok(Err(e)) => tracing::warn!("day tick failed: {e}"),
                 Err(e) => tracing::error!("day tick: {e}"),
             }
+            // Rollover may have moved tasks onto today: the lists re-read after every tick.
+            cx.update(|cx| {
+                if let Some(view) = cx.global::<AppState>().main_view.clone() {
+                    view.update(cx, |v, cx| v.reload_tasks(cx));
+                }
+            });
             cx.background_executor().timer(TICK_EVERY).await;
         })
         .detach();
@@ -329,44 +346,77 @@ fn show_main(cx: &mut App) {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         ..Default::default()
     };
+    let deps = ui_deps(cx);
+    let mut main_view = None;
     let opened = cx.open_window(options, |window, cx| {
         // Closing hides to the tray; tray "Quit" exits.
         window.on_window_should_close(cx, |window, _| {
             hide_window(window);
             false
         });
-        let view = cx.new(|_| Placeholder);
+        let view = cx.new(|cx| MainWindow::new(deps, window, cx));
+        main_view = Some(view.clone());
         cx.new(|cx| Root::new(view, window, cx))
     });
     match opened {
-        Ok(handle) => cx.global_mut::<AppState>().main_window = Some(handle),
+        Ok(handle) => {
+            let state = cx.global_mut::<AppState>();
+            state.main_window = Some(handle);
+            state.main_view = main_view;
+        }
         Err(e) => tracing::error!("could not open the main window: {e}"),
     }
 }
 
-/// Stands in for the main views until they exist; lists anything the user should fix.
-struct Placeholder;
+/// What the views need, taken from the app state.
+fn ui_deps(cx: &App) -> UiDeps {
+    let state = cx.global::<AppState>();
+    UiDeps {
+        engine: state.engine.clone(),
+        rt: state.rt.clone(),
+        settings: state.settings.clone(),
+        settings_path: state.paths.settings.clone(),
+        hooks: Rc::new(AppHooks {
+            rt: state.rt.clone(),
+        }),
+        problems: state.problems.clone(),
+    }
+}
 
-impl Render for Placeholder {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let state = cx.global::<AppState>();
-        let mut problems: Vec<SharedString> = Vec::new();
-        if let Some(e) = &state.settings_error {
-            problems.push(format!("Settings file not used: {e}").into());
+/// The Settings view's hotkey and autostart, through the shell thread and the registry.
+struct AppHooks {
+    rt: Rt,
+}
+
+impl SystemHooks for AppHooks {
+    fn set_hotkey(&self, hotkey: &str, cx: &mut App) -> UiFuture<Result<(), String>> {
+        let Some(shell) = cx.global::<AppState>().shell.as_ref() else {
+            return Box::pin(async { Err("the tray is shutting down".to_string()) });
+        };
+        // Queue the change now; wait for the shell thread's answer (up to 2 s) off the UI thread.
+        let reply = shell.request_hotkey(hotkey);
+        let wait = self.rt.run(async move {
+            tokio::task::spawn_blocking(move || reply.wait())
+                .await
+                .unwrap_or_else(|e| Err(format!("the hotkey change failed: {e}")))
+        });
+        Box::pin(async move { wait.await.unwrap_or_else(|e| Err(e.to_string())) })
+    }
+
+    fn set_autostart(&self, enabled: bool, _: &mut App) -> UiFuture<Result<(), String>> {
+        // Debug builds never touch the registry.
+        if cfg!(debug_assertions) {
+            tracing::info!("debug build: autostart left alone (wanted {enabled})");
+            return Box::pin(async {
+                Err("debug builds never change the Run entry; a release build will".to_string())
+            });
         }
-        if let Some(e) = &state.hotkey_error {
-            problems.push(format!("No quick-capture hotkey: {e}").into());
-        }
-        if let Some(e) = &state.gh_error {
-            problems.push(e.to_string().into());
-        }
-        v_flex()
-            .size_full()
-            .p_6()
-            .gap_3()
-            .child(div().text_xl().child(APP_TITLE))
-            .child("Own your day.")
-            .children(problems)
+        let change = self.rt.run(async move {
+            tokio::task::spawn_blocking(move || autostart::set_autostart(enabled))
+                .await
+                .unwrap_or_else(|e| Err(format!("the autostart change failed: {e}")))
+        });
+        Box::pin(async move { change.await.unwrap_or_else(|e| Err(e.to_string())) })
     }
 }
 

@@ -17,14 +17,30 @@ To be written. Daymark reuses the GitHub CLI login (`gh auth login`).
 
 ## Daily use
 
-To be written.
+### Tasks
+
+![The Today view](docs/images/today.png)
+
+- **Today** lists today's open tasks. Type in the field at the top and press
+  Enter to add one. Tick the checkbox to finish a task; it moves to **Done
+  today** below, and un-ticking it brings it back.
+- Double-click a title to rename it (Enter saves, Escape cancels). The ▸ arrow
+  opens notes and a link; **Open link** opens it in the browser.
+- The ⋯ menu moves a task to tomorrow or to another day in the next week, or
+  drops it. Drag a row onto another to reorder.
+- Open tasks left at the end of a day move to the next day at the day start
+  (04:00 by default) and get a `↻N` badge, N being how many times they moved.
+- **Upcoming** shows the next 7 days. Drag a task onto a day's header to move
+  it there.
+- **Settings** changes the hotkey, the day start, the GitHub poll interval,
+  the watched repositories and Start with Windows. Changes apply at once.
 
 ## Hotkeys
 
-To be written. Default quick capture: `Ctrl+Alt+Space`. If another program
-already owns that combo, Daymark runs without a hotkey, says so in the main
-window and the tray tooltip, and you can set another one in `settings.toml`
-(for example `hotkey = "Ctrl+Alt+Shift+F12"`).
+Default quick capture: `Ctrl+Alt+Space`. If another program already owns that
+combo, Daymark runs without a hotkey and says so in Settings and the tray
+tooltip. Pick another one in Settings (for example `Ctrl+Alt+Shift+F12`); it
+works at once.
 
 ## Where data lives
 
@@ -33,9 +49,11 @@ window and the tray tooltip, and you can set another one in `settings.toml`
 - Logs: `%LOCALAPPDATA%\Daymark\logs\`
 
 If `settings.toml` has a mistake, Daymark leaves the file as it is, runs on
-the defaults and shows the error. Release builds start with Windows, in the
-tray with no window (the `Daymark Desktop` entry under
-`HKCU\...\CurrentVersion\Run`); set `autostart = false` to turn that off. If
+the defaults and shows the error in Settings. The first save from Settings
+copies the broken file to `settings.toml.bak` first. Release builds start with
+Windows, in the tray with no window (the `Daymark Desktop` entry under
+`HKCU\...\CurrentVersion\Run`); turn off Start with Windows in Settings (or
+set `autostart = false`) to stop that. If
 you disable Daymark in Task Manager's Startup apps instead, it stays disabled.
 
 ## Development

@@ -1,0 +1,894 @@
+//! Today (open tasks, the add field and Done today) and Upcoming (the next 7 days).
+//!
+//! Every change runs on the runtime as "mutate, then read a fresh snapshot" under one lock, so
+//! the snapshot that comes back reflects every change made before it. Snapshots carry a sequence
+//! number and an older one never replaces a newer one.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use daymark_core::{Task, TaskId, TaskStatus};
+use gpui::{div, prelude::*, px, Context, Entity, SharedString, Subscription, Window};
+use gpui_component::input::{Input, InputEvent, InputState, TextareaState};
+use gpui_component::{h_flex, v_flex, ActiveTheme as _};
+use jiff::{civil::Date, ToSpan};
+
+use super::task_row::{day_label, Details, DraggedTask, TaskRow};
+use super::UiDeps;
+use crate::engine::{Engine, EngineError};
+
+/// How many days Upcoming shows.
+const UPCOMING_DAYS: u8 = 7;
+
+/// Which list the view shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TasksMode {
+    /// Open tasks for today, then Done today.
+    Today,
+    /// The next days, grouped by day.
+    Upcoming,
+}
+
+/// What the view shows, read from the engine in one go.
+#[derive(Debug, Clone, Default)]
+struct Snapshot {
+    today: Option<Date>,
+    /// Today's open tasks, in position order.
+    open: Vec<Task>,
+    /// Today's done tasks.
+    done: Vec<Task>,
+    /// The next days and their open and done tasks (dropped ones are hidden).
+    upcoming: Vec<(Date, Vec<Task>)>,
+}
+
+impl Snapshot {
+    fn load(engine: &Engine) -> Result<Snapshot, EngineError> {
+        let today = engine.today();
+        let tasks = engine.tasks_on(today)?;
+        let of = |status| -> Vec<Task> {
+            tasks
+                .iter()
+                .filter(|t| t.status == status)
+                .cloned()
+                .collect()
+        };
+        let upcoming = engine
+            .upcoming(UPCOMING_DAYS)?
+            .into_iter()
+            .map(|(day, tasks)| {
+                let shown = tasks
+                    .into_iter()
+                    .filter(|t| t.status != TaskStatus::Dropped)
+                    .collect();
+                (day, shown)
+            })
+            .collect();
+        Ok(Snapshot {
+            today: Some(today),
+            open: of(TaskStatus::Open),
+            done: of(TaskStatus::Done),
+            upcoming,
+        })
+    }
+
+    fn find(&self, id: TaskId) -> Option<&Task> {
+        self.open
+            .iter()
+            .chain(&self.done)
+            .chain(self.upcoming.iter().flat_map(|(_, tasks)| tasks))
+            .find(|t| t.id == id)
+    }
+}
+
+/// The result of one round trip to the engine.
+struct Outcome {
+    seq: u64,
+    /// The change's error, if it failed.
+    error: Option<String>,
+    snapshot: Result<Snapshot, String>,
+}
+
+struct Rename {
+    id: TaskId,
+    input: Entity<InputState>,
+    _enter: Subscription,
+}
+
+/// The Today and Upcoming lists.
+pub struct TasksView {
+    deps: UiDeps,
+    mode: TasksMode,
+    snapshot: Snapshot,
+    /// Sequence number of the snapshot on screen.
+    shown_seq: u64,
+    /// Serialises engine round trips and numbers them.
+    ops: Arc<tokio::sync::Mutex<u64>>,
+    add_input: Entity<InputState>,
+    rename: Option<Rename>,
+    details: HashMap<TaskId, Details>,
+    done_open: bool,
+    error: Option<SharedString>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl TasksView {
+    /// Creates the view and starts loading its data.
+    pub fn new(deps: UiDeps, window: &mut Window, cx: &mut Context<Self>) -> TasksView {
+        let add_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Add a task for today"));
+        let subscription = cx.subscribe_in(&add_input, window, |this, input, ev, window, cx| {
+            // Keep the text until the first snapshot has said which day today is.
+            if let (InputEvent::PressEnter { .. }, Some(_)) = (ev, this.today()) {
+                let title = input.read(cx).value().to_string();
+                input.update(cx, |s, cx| s.set_value("", window, cx));
+                this.add(title, cx);
+            }
+        });
+        let mut view = TasksView {
+            deps,
+            mode: TasksMode::Today,
+            snapshot: Snapshot::default(),
+            shown_seq: 0,
+            ops: Arc::new(tokio::sync::Mutex::new(0)),
+            add_input,
+            rename: None,
+            details: HashMap::new(),
+            done_open: true,
+            error: None,
+            _subscriptions: vec![subscription],
+        };
+        view.reload(cx);
+        view
+    }
+
+    /// Switches between Today and Upcoming.
+    pub fn set_mode(&mut self, mode: TasksMode, cx: &mut Context<Self>) {
+        if self.mode != mode {
+            self.mode = mode;
+            cx.notify();
+        }
+    }
+
+    /// Re-reads everything from the engine (after a day tick, or a settings change).
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.run_op(|_| Ok(()), cx);
+    }
+
+    /// Runs `change` on the runtime, then reads a fresh snapshot, and shows it.
+    fn run_op(
+        &mut self,
+        change: impl FnOnce(&Engine) -> Result<(), EngineError> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = self.deps.engine.clone();
+        let ops = self.ops.clone();
+        let done = self.deps.rt.run(async move {
+            let mut seq = ops.lock().await;
+            *seq += 1;
+            let error = change(&engine).err().map(|e| e.to_string());
+            let snapshot = Snapshot::load(&engine).map_err(|e| e.to_string());
+            Outcome {
+                seq: *seq,
+                error,
+                snapshot,
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = done.await;
+            let _ = this.update(cx, |this, cx| match outcome {
+                Ok(outcome) => this.apply(outcome, cx),
+                Err(e) => {
+                    tracing::error!("task change: {e}");
+                    this.error = Some(format!("Something went wrong: {e}").into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply(&mut self, outcome: Outcome, cx: &mut Context<Self>) {
+        if let Some(e) = outcome.error {
+            tracing::warn!("task change failed: {e}");
+            self.error = Some(e.into());
+        }
+        if outcome.seq < self.shown_seq {
+            return;
+        }
+        match outcome.snapshot {
+            Ok(snapshot) => {
+                self.shown_seq = outcome.seq;
+                self.snapshot = snapshot;
+                // Drop editors for tasks that left the view.
+                let snapshot = &self.snapshot;
+                self.details.retain(|id, _| snapshot.find(*id).is_some());
+                if self
+                    .rename
+                    .as_ref()
+                    .is_some_and(|r| snapshot.find(r.id).is_none())
+                {
+                    self.rename = None;
+                }
+            }
+            Err(e) => {
+                tracing::warn!("could not read tasks: {e}");
+                self.error = Some(format!("Could not read tasks: {e}").into());
+            }
+        }
+        cx.notify();
+    }
+
+    fn today(&self) -> Option<Date> {
+        self.snapshot.today
+    }
+
+    /// Adds an open task at the end of today.
+    pub fn add(&mut self, title: String, cx: &mut Context<Self>) {
+        if title.trim().is_empty() {
+            return;
+        }
+        let Some(today) = self.today() else { return };
+        self.error = None;
+        self.run_op(move |e| e.add_task(&title, today).map(drop), cx);
+    }
+
+    /// Completes (`done`) or reopens a task.
+    pub fn set_done(&mut self, id: TaskId, done: bool, cx: &mut Context<Self>) {
+        self.run_op(
+            move |e| {
+                if done {
+                    e.complete_task(id)
+                } else {
+                    e.reopen_task(id)
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Moves a task to the end of tomorrow.
+    pub fn move_to_tomorrow(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        if let Some(tomorrow) = self.today().and_then(|d| d.checked_add(1.day()).ok()) {
+            self.move_to_day(id, tomorrow, cx);
+        }
+    }
+
+    /// Moves a task to the end of `day`.
+    pub fn move_to_day(&mut self, id: TaskId, day: Date, cx: &mut Context<Self>) {
+        self.run_op(move |e| e.move_task(id, day, u32::MAX), cx);
+    }
+
+    /// Marks a task dropped; it leaves the lists.
+    pub fn drop_task(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        self.run_op(move |e| e.drop_task(id), cx);
+    }
+
+    /// A row was dropped on the row at store `position` of `day`: take that place.
+    ///
+    /// `position` is the store position, which counts done and dropped tasks too, so the move
+    /// lands next to the target row even when hidden rows sit between them.
+    pub fn drop_onto(&mut self, id: TaskId, day: Date, position: u32, cx: &mut Context<Self>) {
+        let unchanged = self
+            .snapshot
+            .find(id)
+            .is_some_and(|t| t.day == day && t.position == position);
+        if !unchanged {
+            self.run_op(move |e| e.move_task(id, day, position), cx);
+        }
+    }
+
+    /// Replaces the title with an input; Enter saves, Escape cancels.
+    pub fn start_rename(&mut self, id: TaskId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.snapshot.find(id) else {
+            return;
+        };
+        let title = task.title.clone();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
+        let enter = cx.subscribe_in(&input, window, |this, _, ev, _, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.commit_rename(cx);
+            }
+        });
+        input.update(cx, |s, cx| s.focus(window, cx));
+        self.rename = Some(Rename {
+            id,
+            input,
+            _enter: enter,
+        });
+        cx.notify();
+    }
+
+    /// Saves the title being edited. Notes and link are kept.
+    pub fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(rename) = self.rename.take() else {
+            return;
+        };
+        let title = rename.input.read(cx).value().to_string();
+        if let Some(task) = self.snapshot.find(rename.id) {
+            if title.trim() != task.title {
+                let (notes, link) = (task.notes.clone(), task.link.clone());
+                self.run_op(move |e| e.edit_task(rename.id, &title, notes, link), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Leaves the title as it was.
+    pub fn cancel_rename(&mut self, cx: &mut Context<Self>) {
+        if self.rename.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Shows or hides the notes and link editors of a row.
+    pub fn toggle_details(&mut self, id: TaskId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.details.remove(&id).is_some() {
+            cx.notify();
+            return;
+        }
+        let Some(task) = self.snapshot.find(id) else {
+            return;
+        };
+        let (notes, link) = (
+            task.notes.clone().unwrap_or_default(),
+            task.link.clone().unwrap_or_default(),
+        );
+        let notes = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(3)
+                .placeholder("Notes")
+                .default_value(notes)
+        });
+        let link = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://")
+                .default_value(link)
+        });
+        self.details.insert(id, Details { notes, link });
+        cx.notify();
+    }
+
+    /// Saves the notes and link of an expanded row. The title is kept.
+    pub fn save_details(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        let (Some(details), Some(task)) = (self.details.get(&id), self.snapshot.find(id)) else {
+            return;
+        };
+        let non_empty = |s: SharedString| {
+            let s = s.trim().to_string();
+            (!s.is_empty()).then_some(s)
+        };
+        let notes = non_empty(details.notes.read(cx).value());
+        let link = non_empty(details.link.read(cx).value());
+        let title = task.title.clone();
+        self.run_op(move |e| e.edit_task(id, &title, notes, link), cx);
+    }
+
+    /// Opens the row's link in the browser. Only `http` and `https` links are opened.
+    pub fn open_link(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        let typed = self
+            .details
+            .get(&id)
+            .map(|d| d.link.read(cx).value().trim().to_string());
+        let saved = self.snapshot.find(id).and_then(|t| t.link.clone());
+        let Some(link) = typed.filter(|l| !l.is_empty()).or(saved) else {
+            return;
+        };
+        if is_web_link(&link) {
+            cx.open_url(&link);
+        } else {
+            self.error = Some(format!("Not opened: {link} is not an http or https link").into());
+            cx.notify();
+        }
+    }
+
+    fn toggle_done_section(&mut self, cx: &mut Context<Self>) {
+        self.done_open = !self.done_open;
+        cx.notify();
+    }
+
+    fn row(&self, task: &Task, cx: &Context<Self>) -> TaskRow {
+        let today = self.today().unwrap_or(task.day);
+        TaskRow::new(task.clone(), cx.entity().downgrade(), today)
+            .rename(
+                self.rename
+                    .as_ref()
+                    .filter(|r| r.id == task.id)
+                    .map(|r| r.input.clone()),
+            )
+            .details(self.details.get(&task.id).cloned())
+    }
+
+    fn render_today(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let today = self
+            .today()
+            .map(|d| d.strftime("%A %-d %B").to_string())
+            .unwrap_or_default();
+        let done_count = self.snapshot.done.len();
+        v_flex()
+            .gap_2()
+            .child(heading("Today", today))
+            .child(Input::new(&self.add_input))
+            .child(
+                v_flex()
+                    .children(self.snapshot.open.iter().map(|t| self.row(t, cx)))
+                    .when(self.snapshot.open.is_empty(), |d| {
+                        d.child(div().py_2().text_color(muted).child("Nothing open today."))
+                    }),
+            )
+            .when(done_count > 0, |d| {
+                d.child(
+                    div()
+                        .id("done-toggle")
+                        .pt_3()
+                        .text_sm()
+                        .text_color(muted)
+                        .cursor_pointer()
+                        .child(format!(
+                            "{} Done today ({done_count})",
+                            if self.done_open { "▾" } else { "▸" }
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_done_section(cx))),
+                )
+                .when(self.done_open, |d| {
+                    d.children(self.snapshot.done.iter().map(|t| self.row(t, cx)))
+                })
+            })
+    }
+
+    fn render_upcoming(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let primary = cx.theme().primary;
+        let today = self.today();
+        v_flex()
+            .gap_3()
+            .child(heading("Upcoming", "Next 7 days".into()))
+            .children(self.snapshot.upcoming.iter().map(|(day, tasks)| {
+                let day = *day;
+                let label = today.map(|t| day_label(day, t)).unwrap_or_default();
+                v_flex()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("day-{day}")))
+                            .py_1()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(label)
+                            // Dropping on a day header moves the task to the end of that day.
+                            .drag_over::<DraggedTask>(move |s, _, _, _| s.text_color(primary))
+                            .on_drop(cx.listener(move |this, d: &DraggedTask, _, cx| {
+                                this.move_to_day(d.id, day, cx)
+                            })),
+                    )
+                    .children(tasks.iter().map(|t| self.row(t, cx)))
+                    .when(tasks.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .py_1()
+                                .text_sm()
+                                .text_color(muted)
+                                .child("Nothing planned."),
+                        )
+                    })
+            }))
+    }
+}
+
+fn heading(title: &'static str, subtitle: String) -> impl IntoElement {
+    h_flex()
+        .gap_3()
+        .items_baseline()
+        .child(
+            div()
+                .text_xl()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(div().text_sm().opacity(0.7).child(subtitle))
+}
+
+/// Whether `link` is safe to hand to the shell: only web links, never a path or a program.
+fn is_web_link(link: &str) -> bool {
+    let lower = link.to_ascii_lowercase();
+    (lower.starts_with("https://") || lower.starts_with("http://"))
+        && !link.contains(char::is_whitespace)
+}
+
+impl Render for TasksView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let danger = cx.theme().danger;
+        let body = match self.mode {
+            TasksMode::Today => self.render_today(cx).into_any_element(),
+            TasksMode::Upcoming => self.render_upcoming(cx).into_any_element(),
+        };
+        div()
+            .id("tasks-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                v_flex()
+                    .max_w(px(760.))
+                    .p_6()
+                    .gap_2()
+                    .children(self.error.clone().map(|e| {
+                        div()
+                            .id("tasks-error")
+                            .text_sm()
+                            .text_color(danger)
+                            .child(e)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.error = None;
+                                cx.notify();
+                            }))
+                    }))
+                    .child(body),
+            )
+    }
+}
+
+// Test-only views of what is on screen.
+#[cfg(test)]
+impl TasksView {
+    fn titles(tasks: &[Task]) -> Vec<String> {
+        tasks.iter().map(|t| t.title.clone()).collect()
+    }
+
+    pub fn open_titles(&self) -> Vec<String> {
+        Self::titles(&self.snapshot.open)
+    }
+
+    pub fn done_titles(&self) -> Vec<String> {
+        Self::titles(&self.snapshot.done)
+    }
+
+    pub fn upcoming_titles(&self, day: Date) -> Vec<String> {
+        self.snapshot
+            .upcoming
+            .iter()
+            .find(|(d, _)| *d == day)
+            .map(|(_, tasks)| Self::titles(tasks))
+            .unwrap_or_default()
+    }
+
+    pub fn open_badges(&self) -> Vec<Option<SharedString>> {
+        self.snapshot
+            .open
+            .iter()
+            .map(super::task_row::carry_badge)
+            .collect()
+    }
+
+    pub fn add_input(&self) -> Entity<InputState> {
+        self.add_input.clone()
+    }
+
+    pub fn shown_today(&self) -> Option<Date> {
+        self.today()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use daymark_core::FakeClock;
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use gpui_component::Root;
+    use jiff::ToSpan;
+
+    use super::*;
+    use crate::engine::testutil::{harness_no_github, Harness, DAY1};
+    use crate::runtime::Rt;
+    use crate::ui::{Problems, SystemHooks, UiDeps, UiFuture};
+
+    /// Records hotkey and autostart calls and answers with preset results.
+    #[derive(Default)]
+    pub struct FakeHooks {
+        pub hotkeys: RefCell<Vec<String>>,
+        pub hotkey_result: RefCell<Option<String>>,
+        pub autostart: RefCell<Vec<bool>>,
+    }
+
+    impl SystemHooks for FakeHooks {
+        fn set_hotkey(&self, hotkey: &str, _: &mut gpui::App) -> UiFuture<Result<(), String>> {
+            self.hotkeys.borrow_mut().push(hotkey.to_string());
+            let result = match self.hotkey_result.borrow().clone() {
+                Some(e) => Err(e),
+                None => Ok(()),
+            };
+            Box::pin(async move { result })
+        }
+
+        fn set_autostart(&self, enabled: bool, _: &mut gpui::App) -> UiFuture<Result<(), String>> {
+            self.autostart.borrow_mut().push(enabled);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// An engine (no GitHub) with an inline runtime, and the deps the views take.
+    pub struct Setup {
+        pub deps: UiDeps,
+        pub clock: Arc<FakeClock>,
+        pub hooks: Rc<FakeHooks>,
+        /// Keeps the temp store alive for the test.
+        pub _dir: tempfile::TempDir,
+    }
+
+    pub fn setup(cx: &mut TestAppContext, settings_path: Option<PathBuf>) -> Setup {
+        cx.update(gpui_component::init);
+        let Harness {
+            engine,
+            clock,
+            settings,
+            _dir: dir,
+            ..
+        } = harness_no_github(DAY1);
+        let hooks = Rc::new(FakeHooks::default());
+        let problems = cx.update(|cx| cx.new(|_| Problems::default()));
+        let deps = UiDeps {
+            engine: Arc::new(engine),
+            rt: Rt::inline(),
+            settings,
+            settings_path: settings_path.unwrap_or_else(|| dir.path().join("settings.toml")),
+            hooks: hooks.clone(),
+            problems,
+        };
+        Setup {
+            deps,
+            clock,
+            hooks,
+            _dir: dir,
+        }
+    }
+
+    /// Opens `build`'s view in a test window wrapped in `Root`, as the app does.
+    pub fn open<V: Render>(
+        cx: &mut TestAppContext,
+        build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
+    ) -> (Entity<V>, &mut VisualTestContext) {
+        let slot = Rc::new(RefCell::new(None));
+        let out = slot.clone();
+        let (_, vcx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| build(window, cx));
+            *out.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("view built");
+        (view, vcx)
+    }
+
+    fn open_tasks<'a>(
+        cx: &'a mut TestAppContext,
+        s: &Setup,
+    ) -> (Entity<TasksView>, &'a mut VisualTestContext) {
+        let deps = s.deps.clone();
+        let (view, vcx) = open(cx, move |window, cx| TasksView::new(deps, window, cx));
+        vcx.run_until_parked();
+        (view, vcx)
+    }
+
+    fn titles(tasks: Vec<Task>) -> Vec<String> {
+        tasks.into_iter().map(|t| t.title).collect()
+    }
+
+    #[gpui::test]
+    async fn add_task_from_today_input(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let (view, cx) = open_tasks(cx, &s);
+        let input = view.read_with(cx, |v, _| v.add_input());
+        cx.update(|window, cx| input.update(cx, |i, cx| i.focus(window, cx)));
+        cx.simulate_input("Review PR");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        let today = s.deps.engine.today();
+        assert_eq!(
+            titles(s.deps.engine.tasks_on(today).unwrap()),
+            ["Review PR"]
+        );
+        assert_eq!(view.read_with(cx, |v, _| v.open_titles()), ["Review PR"]);
+        assert_eq!(input.read_with(cx, |i, _| i.value()), "");
+    }
+
+    #[gpui::test]
+    async fn completing_moves_row_to_done(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let task = s
+            .deps
+            .engine
+            .add_task("Review PR", s.deps.engine.today())
+            .unwrap();
+        let (view, cx) = open_tasks(cx, &s);
+        assert_eq!(view.read_with(cx, |v, _| v.open_titles()), ["Review PR"]);
+
+        // What the row's checkbox calls.
+        view.update(cx, |v, cx| v.set_done(task.id, true, cx));
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |v, _| v.open_titles()).is_empty());
+        assert_eq!(view.read_with(cx, |v, _| v.done_titles()), ["Review PR"]);
+
+        // Un-checking reopens it.
+        view.update(cx, |v, cx| v.set_done(task.id, false, cx));
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.open_titles()), ["Review PR"]);
+        assert!(view.read_with(cx, |v, _| v.done_titles()).is_empty());
+    }
+
+    #[gpui::test]
+    async fn move_to_tomorrow_shows_in_upcoming(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let today = s.deps.engine.today();
+        let task = s.deps.engine.add_task("Review PR", today).unwrap();
+        let (view, cx) = open_tasks(cx, &s);
+
+        // What the menu's "Move to tomorrow" calls.
+        view.update(cx, |v, cx| v.move_to_tomorrow(task.id, cx));
+        cx.run_until_parked();
+        let tomorrow = today.checked_add(1.day()).unwrap();
+        assert!(view.read_with(cx, |v, _| v.open_titles()).is_empty());
+        assert_eq!(
+            view.read_with(cx, |v, _| v.upcoming_titles(tomorrow)),
+            ["Review PR"]
+        );
+        view.update(cx, |v, cx| v.set_mode(TasksMode::Upcoming, cx));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn rollover_reflected_after_tick(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let engine = s.deps.engine.clone();
+        assert!(engine.tick().await.unwrap().is_none());
+        engine.add_task("Review PR", engine.today()).unwrap();
+        let (view, cx) = open_tasks(cx, &s);
+        assert_eq!(view.read_with(cx, |v, _| v.open_badges()), [None]);
+
+        s.clock.advance(1.day());
+        engine.tick().await.unwrap();
+        // What the app's tick loop does after every tick.
+        view.update(cx, |v, cx| v.reload(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |v, _| v.shown_today()),
+            Some(engine.today())
+        );
+        assert_eq!(view.read_with(cx, |v, _| v.open_titles()), ["Review PR"]);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.open_badges()),
+            [Some("↻1".into())]
+        );
+    }
+
+    #[gpui::test]
+    async fn drop_onto_takes_the_target_place(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let today = s.deps.engine.today();
+        let e = &s.deps.engine;
+        let a = e.add_task("A", today).unwrap();
+        let b = e.add_task("B", today).unwrap();
+        let c = e.add_task("C", today).unwrap();
+        // B is done: hidden from the open list but still holding store position 1.
+        e.complete_task(b.id).unwrap();
+        let (view, cx) = open_tasks(cx, &s);
+        assert_eq!(view.read_with(cx, |v, _| v.open_titles()), ["A", "C"]);
+
+        // What dropping C on A's row calls.
+        view.update(cx, |v, cx| v.drop_onto(c.id, today, a.position, cx));
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.open_titles()), ["C", "A"]);
+    }
+
+    #[gpui::test]
+    async fn rename_keeps_notes_and_link(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let e = &s.deps.engine;
+        let t = e.add_task("Old", e.today()).unwrap();
+        e.edit_task(t.id, "Old", Some("n".into()), Some("https://x.test".into()))
+            .unwrap();
+        let (view, cx) = open_tasks(cx, &s);
+        cx.update(|window, cx| view.update(cx, |v, cx| v.start_rename(t.id, window, cx)));
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("New");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let stored = &e.tasks_on(e.today()).unwrap()[0];
+        assert_eq!(stored.title, "New");
+        assert_eq!(stored.notes.as_deref(), Some("n"));
+        assert_eq!(stored.link.as_deref(), Some("https://x.test"));
+    }
+
+    /// Lays the window out and paints it, recording the rows' bounds.
+    fn draw(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    fn center(cx: &mut VisualTestContext, selector: &'static str) -> gpui::Point<gpui::Pixels> {
+        cx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} not drawn"))
+            .center()
+    }
+
+    #[gpui::test]
+    async fn mouse_drag_and_checkbox_click(cx: &mut TestAppContext) {
+        use gpui::{point, px, Modifiers, MouseButton};
+        let s = setup(cx, None);
+        let today = s.deps.engine.today();
+        for title in ["A", "B", "C"] {
+            s.deps.engine.add_task(title, today).unwrap();
+        }
+        let (view, cx) = open_tasks(cx, &s);
+        draw(cx);
+
+        // Drag C onto A with the mouse.
+        let (from, to) = (center(cx, "row-C"), center(cx, "row-A"));
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(
+            point(from.x, from.y - px(8.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.open_titles()), ["C", "A", "B"]);
+
+        // Click A's checkbox.
+        draw(cx);
+        let check = center(cx, "check-A");
+        cx.simulate_click(check, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.open_titles()), ["C", "B"]);
+        assert_eq!(view.read_with(cx, |v, _| v.done_titles()), ["A"]);
+    }
+
+    #[gpui::test]
+    async fn rows_render_in_every_state(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let e = s.deps.engine.clone();
+        e.tick().await.unwrap();
+        let carried = e.add_task("Carried", e.today()).unwrap();
+        s.clock.advance(1.day());
+        e.tick().await.unwrap();
+        let today = e.today();
+        let done = e.add_task("Done", today).unwrap();
+        e.complete_task(done.id).unwrap();
+        let renamed = e.add_task("Renaming", today).unwrap();
+        let later = e
+            .add_task("Later", today.checked_add(2.days()).unwrap())
+            .unwrap();
+        let (view, cx) = open_tasks(cx, &s);
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.toggle_details(carried.id, window, cx);
+                v.toggle_details(done.id, window, cx);
+                v.start_rename(renamed.id, window, cx);
+            })
+        });
+        draw(cx);
+        for selector in ["row-Carried", "row-Done", "row-Renaming"] {
+            assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+        }
+        view.update(cx, |v, cx| v.set_mode(TasksMode::Upcoming, cx));
+        cx.update(|window, cx| view.update(cx, |v, cx| v.toggle_details(later.id, window, cx)));
+        draw(cx);
+        assert!(cx.debug_bounds("row-Later").is_some());
+        assert!(
+            cx.debug_bounds("row-Carried").is_none(),
+            "Today rows are not drawn"
+        );
+    }
+
+    #[test]
+    fn only_web_links_open() {
+        assert!(is_web_link("https://github.com/acme/api/pull/1"));
+        assert!(is_web_link("HTTP://example.test"));
+        assert!(!is_web_link("C:\\Windows\\System32\\calc.exe"));
+        assert!(!is_web_link("file:///C:/x"));
+        assert!(!is_web_link("https://a b"));
+    }
+}

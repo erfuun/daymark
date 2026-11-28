@@ -3,20 +3,40 @@
 //! GPUI's foreground executor is not a tokio runtime, so anything that needs tokio (the engine,
 //! octocrab, `spawn_blocking` for `gh`) runs through [`Rt::run`]. Tests can inject their own
 //! runtime handle with [`Rt::new`] (GPUI tests then need `cx.executor().allow_parking()`, see
-//! `spikes/tray-hotkey/FINDINGS.md` §5b).
+//! `spikes/tray-hotkey/FINDINGS.md` §5b), or use `Rt::inline`, which runs the work on whatever
+//! executor awaits it, so GPUI tests stay deterministic.
 
 use std::future::Future;
+use std::pin::Pin;
 
 use tokio::runtime::Handle;
 
 /// A handle to the tokio runtime the app's async work runs on.
 #[derive(Clone, Debug)]
-pub struct Rt(Handle);
+pub struct Rt(Inner);
+
+#[derive(Clone, Debug)]
+enum Inner {
+    Tokio(Handle),
+    /// Test only: run the future where it is awaited. Work that needs tokio (timers,
+    /// `spawn_blocking`) panics here, so tests using it avoid those paths.
+    #[cfg(test)]
+    Inline,
+}
+
+/// What [`Rt::run`] returns.
+pub type RtFuture<T> = Pin<Box<dyn Future<Output = Result<T, TaskFailed>> + Send + 'static>>;
 
 impl Rt {
     /// Wraps an existing runtime handle.
     pub fn new(handle: Handle) -> Rt {
-        Rt(handle)
+        Rt(Inner::Tokio(handle))
+    }
+
+    /// Runs each future on the executor that awaits it (GPUI tests).
+    #[cfg(test)]
+    pub fn inline() -> Rt {
+        Rt(Inner::Inline)
     }
 
     /// Starts the app's runtime on its own thread, kept alive for the life of the process.
@@ -50,16 +70,22 @@ impl Rt {
     /// Runs `f` on the runtime and returns a future, awaitable from any executor (including
     /// GPUI's), that resolves to its output, or to [`TaskFailed`] if `f` panicked or the
     /// runtime shut down first. A panic in `f` never reaches the awaiting (UI) thread.
-    pub fn run<F>(&self, f: F) -> impl Future<Output = Result<F::Output, TaskFailed>> + 'static
+    pub fn run<F>(&self, f: F) -> RtFuture<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.0.spawn(async move {
-            let _ = tx.send(f.await);
-        });
-        async move { rx.await.map_err(|_| TaskFailed) }
+        match &self.0 {
+            Inner::Tokio(handle) => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                handle.spawn(async move {
+                    let _ = tx.send(f.await);
+                });
+                Box::pin(async move { rx.await.map_err(|_| TaskFailed) })
+            }
+            #[cfg(test)]
+            Inner::Inline => Box::pin(async move { Ok(f.await) }),
+        }
     }
 }
 

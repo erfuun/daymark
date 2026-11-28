@@ -63,6 +63,27 @@ single-instance mutex and show-window event (`single_instance`, with
 test-only object names so a running Daymark is not disturbed). Nothing in the
 suite creates a tray icon, registers a hotkey or touches the registry.
 
+## UI tests
+
+`crates/app/src/ui` is tested with `#[gpui::test]` on GPUI's headless test
+platform. `tasks_view::tests::setup` builds an engine without GitHub over a
+temp store and `FakeClock`, an inline `Rt` (`Rt::inline()`, so no tokio
+runtime or `allow_parking` is needed and the tests are deterministic) and a
+`FakeHooks` that records hotkey and autostart calls. Views open inside
+gpui-component's `Root`, as in the app.
+
+- `tasks_view`: adding from the Today field by typing and pressing Enter,
+  completing and reopening, Move to tomorrow showing in Upcoming, a rollover
+  after a tick showing `↻1`, dropping a row onto another (with a hidden done
+  task between them), renaming without losing notes and link, a real mouse
+  drag and a checkbox click (rows carry `debug_selector`s, which exist only in
+  test builds), and drawing rows in every state (badge, done, renaming,
+  expanded, Upcoming).
+- `settings_view`: the first save after a malformed file writes
+  `settings.toml.bak` and later saves leave it alone; a new day start moves
+  rollover on the next tick; a failed ("busy") hotkey is not saved and the
+  form shows the old one; the watched-repos line format round-trips.
+
 The icon generator has its own test: `cargo test -p xtask` checks that the
 background of the brand mark becomes transparent and the sun stays opaque.
 
@@ -74,9 +95,8 @@ Daymark runs at a time, and debug and release builds share the lock, so quit
 one before starting the other.
 
 `Ctrl+Alt+Space` is taken by another program on the development machine. If
-the main window says "No quick-capture hotkey", set another combo first, for
-example `hotkey = "Ctrl+Alt+Shift+F12"` in `%APPDATA%\Daymark\settings.toml`,
-and restart.
+Settings says the hotkey is "Not active", set another combo there first, for
+example `Ctrl+Alt+Shift+F12`, and save.
 
 1. Launch. The tray icon appears (it may be in the ^ overflow), and hovering
    it shows "Daymark". When no hotkey is active, the tooltip has a second line,
@@ -107,6 +127,51 @@ and restart.
    stays hidden until opened from the tray.
 9. Minimize the main window, then tray, Open: it is restored, not left
    minimized.
+
+### Main window checklist
+
+Run `cargo run -p daymark-app`. These use the real data folder, so delete the
+test tasks afterwards (Drop them).
+
+1. The window follows Windows' light/dark setting. Switch it in Settings,
+   Personalization, Colors while Daymark is open: the window follows. Primary
+   buttons, switches, the focus ring and the active sidebar item are orange
+   (`#FE8604`) in both modes.
+2. Today: type a task in the field at the top and press Enter. It appears at
+   the end of the list and the field clears.
+3. Tick a task's checkbox: it moves to Done today. Click "Done today" to fold
+   and unfold that section. Un-tick a done task: it goes back to the list.
+4. Double-click a title, type, press Enter: renamed. Double-click again and
+   press Escape: the title is unchanged.
+5. Click ▸ on a row: notes and link fields appear. Type both and click Save,
+   then collapse and expand again: they were kept. Click Open link: the default
+   browser opens it. A link that is not `http(s)://` is refused with a message.
+6. Row menu (⋯): Move to tomorrow moves the task to Upcoming under Tomorrow.
+   Pick day lists today and the next 7 days, minus the day the task is already
+   on, and moves it to the one picked. Drop removes it
+   from every list.
+7. Drag a row onto another row: it takes that row's place. In Upcoming, drag a
+   row onto another day's header: it moves to the end of that day.
+8. Upcoming shows the next 7 days under day headers ("Tomorrow", then for
+   example "Mon 30 Nov"), with the same rows.
+9. Rollover: with an open task today, set Day starts at to the next hour in
+   Settings and save, or leave Daymark running past the day start. Within a
+   minute the task shows on the new day with a `↻1` badge, without a restart.
+10. Settings shows "Not active: ..." under the hotkey when it could not be
+    registered, and a dot appears beside Settings in the sidebar. Enter a free
+    combo (for example `Ctrl+Alt+Shift+F12`) and save: the line says "Active",
+    the hotkey works at once and `settings.toml` holds it. Open the tray menu,
+    then save another combo within 2 s: the view says the tray was busy and to
+    try again, and `settings.toml` keeps the old combo.
+11. Quit, put `day_start_hour = = 3` in `settings.toml` and launch: Settings
+    shows the error at the top. Save once: `settings.toml.bak` holds the broken
+    text and `settings.toml` is valid. Save again: the `.bak` is unchanged.
+12. Day start, poll interval and watched repos apply without a restart (the
+    log's "next board refresh in N s" follows the new interval after the next
+    refresh). (release build) Turning Start with Windows off removes the Run
+    value; a debug build says it leaves the Run entry alone.
+13. Log out of `gh` (`gh auth logout`) and launch: Board and Settings show
+    "GitHub is not connected". Log back in afterwards.
 
 ### Icons
 

@@ -38,6 +38,8 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+gpui-component = { workspace = true, features = ["test-support"] }
 daymark-github = { workspace = true, features = ["fake"] }
 async-trait = { workspace = true }
 tempfile = { workspace = true }

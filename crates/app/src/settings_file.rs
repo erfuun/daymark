@@ -4,7 +4,7 @@
 //! user's hand edits survive until they fix them or save from the Settings view.
 
 use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use daymark_core::{Settings, SettingsError};
 
@@ -50,6 +50,24 @@ pub fn load_settings(path: &Path) -> LoadedSettings {
     }
 }
 
+/// `settings.toml.bak` beside `path`.
+pub fn backup_path(path: &Path) -> PathBuf {
+    let mut bak = path.as_os_str().to_owned();
+    bak.push(".bak");
+    PathBuf::from(bak)
+}
+
+/// Copies the file at `path` to [`backup_path`], replacing an older backup. Returns the backup's
+/// path, or `None` when there is no file to back up.
+pub fn backup_settings(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    let bak = backup_path(path);
+    match std::fs::copy(path, &bak) {
+        Ok(_) => Ok(Some(bak)),
+        Err(e) if e.kind() == ErrorKind::NotFound && !path.exists() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Writes `s` to `path` atomically: a temp file beside it, then a rename.
 pub fn save_settings(path: &Path, s: &Settings) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
@@ -57,7 +75,7 @@ pub fn save_settings(path: &Path, s: &Settings) -> std::io::Result<()> {
     }
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
-    let tmp = std::path::PathBuf::from(tmp);
+    let tmp = PathBuf::from(tmp);
     let written = (|| {
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(s.to_toml().as_bytes())?;
@@ -106,6 +124,18 @@ mod tests {
         assert_eq!(loaded.settings, Settings::default());
         assert_eq!(loaded.error, Some(SettingsError::PollTooShort(5)));
         assert_eq!(std::fs::read(&path).unwrap(), b"poll_interval_secs = 5");
+    }
+
+    #[test]
+    fn backup_copies_the_file_and_skips_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        assert_eq!(backup_settings(&path).unwrap(), None);
+        std::fs::write(&path, "hand = = edit").unwrap();
+        let bak = backup_settings(&path).unwrap().unwrap();
+        assert_eq!(bak, dir.path().join("settings.toml.bak"));
+        assert_eq!(std::fs::read(&bak).unwrap(), b"hand = = edit");
+        assert_eq!(std::fs::read(&path).unwrap(), b"hand = = edit");
     }
 
     #[test]

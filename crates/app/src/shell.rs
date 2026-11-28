@@ -31,8 +31,11 @@ const TOOLTIP_MAX: usize = 127;
 /// Thread message telling the loop to drain the command queue.
 const WM_SHELL_COMMAND: u32 = WM_APP + 1;
 
-/// Longest the UI thread waits for the shell thread to answer [`ShellHandle::set_hotkey`].
+/// Longest [`HotkeyReply::wait`] waits for the shell thread to answer.
 pub const HOTKEY_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The error [`HotkeyReply::wait`] returns when the shell thread did not answer in time.
+pub const HOTKEY_BUSY: &str = "shell thread busy";
 
 /// Resource id of the app icon: winresource's `set_icon` embeds it as "1" (`build.rs`).
 const ICON_RESOURCE_ID: u16 = 1;
@@ -77,7 +80,7 @@ impl std::fmt::Debug for ShellHandle {
 
 impl ShellHandle {
     /// Why no hotkey, or not the configured one, was active at startup. Not updated by
-    /// [`ShellHandle::set_hotkey`], whose result the caller keeps instead.
+    /// [`ShellHandle::request_hotkey`], whose result the caller keeps instead.
     pub fn startup_hotkey_error(&self) -> Option<&str> {
         self.startup_hotkey_error.as_deref()
     }
@@ -89,23 +92,13 @@ impl ShellHandle {
         self.send(Command::SetTooltip(text));
     }
 
-    /// Replaces the hotkey. On failure the old hotkey stays active.
+    /// Asks the shell thread to replace the hotkey; on failure the old hotkey stays active.
     ///
-    /// Waits at most [`HOTKEY_REPLY_TIMEOUT`] for the shell thread, which cannot answer while
-    /// the tray menu is open. On that timeout it returns an error, though the change may still
-    /// be applied once the thread is free.
-    // First caller: the Settings view (Task 12).
-    #[allow(dead_code)]
-    pub fn set_hotkey(&self, hotkey: &str) -> Result<(), String> {
+    /// Returns at once. Call [`HotkeyReply::wait`] off the UI thread for the answer.
+    pub fn request_hotkey(&self, hotkey: &str) -> HotkeyReply {
         let (tx, rx) = mpsc::channel();
         self.send(Command::SetHotkey(hotkey.to_string(), tx));
-        match rx.recv_timeout(HOTKEY_REPLY_TIMEOUT) {
-            Ok(result) => result,
-            Err(mpsc::RecvTimeoutError::Timeout) => Err("shell thread busy".into()),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err("the tray thread is not running".into())
-            }
-        }
+        HotkeyReply(rx)
     }
 
     /// Removes the tray icon, unregisters the hotkey and waits for the thread to end.
@@ -117,6 +110,27 @@ impl ShellHandle {
         if self.commands.send(cmd).is_ok() {
             // SAFETY: posting to a thread id; fails harmlessly if the thread has ended.
             unsafe { PostThreadMessageW(self.thread_id, WM_SHELL_COMMAND, 0, 0) };
+        }
+    }
+}
+
+/// The pending answer to [`ShellHandle::request_hotkey`].
+#[derive(Debug)]
+pub struct HotkeyReply(mpsc::Receiver<Result<(), String>>);
+
+impl HotkeyReply {
+    /// Blocks for at most [`HOTKEY_REPLY_TIMEOUT`]; never call it on the UI thread.
+    ///
+    /// The shell thread cannot answer while the tray menu is open. On that timeout this returns
+    /// `Err("shell thread busy")`, though the change may still be applied once the thread is
+    /// free.
+    pub fn wait(self) -> Result<(), String> {
+        match self.0.recv_timeout(HOTKEY_REPLY_TIMEOUT) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(HOTKEY_BUSY.into()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("the tray thread is not running".into())
+            }
         }
     }
 }
