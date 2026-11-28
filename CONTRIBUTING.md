@@ -49,9 +49,14 @@ never an error.
    `MIGRATIONS[i]` takes version `i` to `i + 1`.
 3. Add a `vN.redb` fixture for the new version under
    `crates/store/tests/fixtures/`, plus a test in
-   `crates/store/tests/open.rs` that opens it. Keep older fixtures frozen.
-   The generator refuses to overwrite an existing fixture unless
-   `DAYMARK_REGEN_FIXTURE=1` is set; see "Fixtures" in `docs/testing.md`.
+   `crates/store/tests/open.rs` that opens it. Keep older fixtures frozen:
+   `v1.redb` (tasks and `last_rollover_day`) and `v1-briefing.redb` (a
+   briefing with every optional field set, plus the `last_briefing_at` and
+   `briefing_seen` meta keys). A new table or meta key that arrives within a
+   schema version (as briefings did in v1) gets its own `vN-<what>.redb`
+   fixture the same way. Each generator refuses to
+   overwrite an existing fixture unless `DAYMARK_REGEN_FIXTURE=1` is set; see
+   "Fixtures" in `docs/testing.md`.
 
 ## Adding a data source
 

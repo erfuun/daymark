@@ -4,7 +4,8 @@
 use std::fs;
 use std::path::Path;
 
-use daymark_core::{Task, TaskStatus};
+use daymark_core::github::{CiState, MergedPr, PullRequest, RepoRef, ReviewState};
+use daymark_core::{Briefing, Task, TaskLine, TaskStatus};
 use daymark_store::{Store, StoreError, SCHEMA_VERSION};
 use jiff::civil::{date, Date};
 use jiff::Timestamp;
@@ -104,9 +105,9 @@ fn opens_v1_fixture() {
 ///   DAYMARK_REGEN_FIXTURE=1 cargo test -p daymark-store -- --ignored generate_fixture_v1
 ///
 /// The fixture holds an open task (notes and link), a done task
-/// (`completed_at`) and `last_rollover_day`. It has no briefing yet: the briefing
-/// API arrives in Task 8, which must extend this fixture only through a new
-/// version (v1 stays frozen once committed).
+/// (`completed_at`) and `last_rollover_day`. It has no briefing: v1 stays frozen
+/// once committed, so the stored `Briefing` and its meta keys are frozen in a
+/// second fixture, `v1-briefing.redb` (see `generate_briefing_fixture_v1`).
 #[test]
 #[ignore = "run manually to (re)generate tests/fixtures/v1.redb"]
 fn generate_fixture_v1() {
@@ -133,4 +134,101 @@ fn generate_fixture_v1() {
     s.insert_task(&done).unwrap();
     // Records last_rollover_day in meta; nothing is before the fixture day.
     s.apply_rollover(fixture_day()).unwrap();
+}
+
+/// The briefing frozen in `tests/fixtures/v1-briefing.redb`. Every optional field is `Some`
+/// and every field of the same type holds a different value, so a reordered or retyped field
+/// fails to decode or decodes to something else.
+fn fixture_briefing() -> Briefing {
+    let repo = RepoRef {
+        owner: "acme".into(),
+        name: "api".into(),
+    };
+    let carried = TaskLine {
+        title: "Carried fixture task".into(),
+        carried_over: 2,
+    };
+    Briefing {
+        day: fixture_day(),
+        since: Timestamp::from_second(1_800_000_000).unwrap(),
+        until: Timestamp::from_second(1_800_086_400).unwrap(),
+        completed: vec![TaskLine {
+            title: "Completed fixture task".into(),
+            carried_over: 1,
+        }],
+        merged: Some(vec![MergedPr {
+            repo: repo.clone(),
+            number: 41,
+            title: "Merged fixture PR".into(),
+            url: "https://github.com/acme/api/pull/41".into(),
+            merged_at: Timestamp::from_second(1_800_040_000).unwrap(),
+        }]),
+        carried_over: vec![carried.clone()],
+        today: vec![
+            carried,
+            TaskLine {
+                title: "Today fixture task".into(),
+                carried_over: 0,
+            },
+        ],
+        waiting_count: Some(3),
+        failing_prs: Some(vec![PullRequest {
+            repo,
+            number: 42,
+            title: "Failing fixture PR".into(),
+            url: "https://github.com/acme/api/pull/42".into(),
+            draft: true,
+            ci: CiState::Failing,
+            review: ReviewState::ChangesRequested,
+            mergeable: Some(false),
+            updated_at: Timestamp::from_second(1_800_050_000).unwrap(),
+        }]),
+    }
+}
+
+/// `last_briefing_at` in the briefing fixture.
+fn fixture_briefing_at() -> Timestamp {
+    Timestamp::from_second(1_800_086_400).unwrap()
+}
+
+fn briefing_fixture_path() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1-briefing.redb")
+}
+
+#[test]
+fn opens_v1_briefing_fixture() {
+    let d = tempfile::tempdir().unwrap();
+    let p = db_path(&d);
+    fs::copy(briefing_fixture_path(), &p).unwrap();
+    let s = Store::open(&p).unwrap();
+    assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
+    assert_eq!(s.briefing(fixture_day()).unwrap(), Some(fixture_briefing()));
+    assert_eq!(s.briefing_days().unwrap(), vec![fixture_day()]);
+    assert_eq!(s.last_briefing_at().unwrap(), Some(fixture_briefing_at()));
+    assert_eq!(s.briefing_seen().unwrap(), Some(fixture_day()));
+}
+
+/// Generates the frozen v1 briefing fixture: one briefing with every optional field set, plus
+/// the `last_briefing_at` and `briefing_seen` meta keys. Refuses to overwrite an existing file
+/// unless `DAYMARK_REGEN_FIXTURE=1`. The name does not start with `generate_fixture_v1`, so
+/// regenerating `v1.redb` never touches this file. Run with:
+///   DAYMARK_REGEN_FIXTURE=1 cargo test -p daymark-store --test open -- --ignored --exact generate_briefing_fixture_v1
+#[test]
+#[ignore = "run manually to (re)generate tests/fixtures/v1-briefing.redb"]
+fn generate_briefing_fixture_v1() {
+    let target = briefing_fixture_path();
+    if target.exists() {
+        assert_eq!(
+            std::env::var("DAYMARK_REGEN_FIXTURE").as_deref(),
+            Ok("1"),
+            "{} exists; set DAYMARK_REGEN_FIXTURE=1 to overwrite it",
+            target.display()
+        );
+        fs::remove_file(&target).unwrap();
+    }
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let s = Store::open(&target).unwrap();
+    s.put_briefing(&fixture_briefing()).unwrap();
+    s.set_last_briefing_at(fixture_briefing_at()).unwrap();
+    s.set_briefing_seen(fixture_day()).unwrap();
 }

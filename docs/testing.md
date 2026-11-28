@@ -19,20 +19,30 @@ No test calls real GitHub.
 
 ## Fixtures
 
-Committed `.redb` fixture databases live under `crates/store/tests/fixtures/`,
-one per past schema version. The rule: **every schema bump adds a `vN.redb`
-fixture and a test that opens it.** Postcard is not self-describing, so a
-fixture is the only thing that catches an accidental change to a stored type.
+Committed `.redb` fixture databases live under `crates/store/tests/fixtures/`.
+The rule: **every schema bump adds a `vN.redb` fixture and a test that opens
+it.** Postcard is not self-describing, so a fixture is the only thing that
+catches an accidental change to a stored type. A version may have more than
+one fixture (`vN-<what>.redb`) when a stored type arrives after the first one
+is frozen; each is frozen once committed.
 
-`v1.redb` is produced by the ignored test `generate_fixture_v1`. It holds one
-task plus `last_rollover_day` (no briefing yet: that API arrives with Task 8).
-The test refuses to overwrite an existing fixture unless
-`DAYMARK_REGEN_FIXTURE=1`, so a stray `--ignored` run cannot change a frozen
-file:
+| Fixture | Generator (ignored test) | Holds | Checked by |
+|---|---|---|---|
+| `v1.redb` | `generate_fixture_v1` | an open task with notes and link, a done task, `last_rollover_day` | `opens_v1_fixture` |
+| `v1-briefing.redb` | `generate_briefing_fixture_v1` | one `Briefing` with every optional field set (merged PRs, waiting count, failing PRs) and carried-over and today lines, plus the `last_briefing_at` and `briefing_seen` meta keys | `opens_v1_briefing_fixture` (every decoded field) |
+
+Both tests live in `crates/store/tests/open.rs`. A generator refuses to
+overwrite an existing fixture unless `DAYMARK_REGEN_FIXTURE=1`, so a stray
+`--ignored` run cannot change a frozen file. Regenerate one at a time, by
+exact name:
 
 ```powershell
-$env:DAYMARK_REGEN_FIXTURE = "1"; cargo test -p daymark-store -- --ignored generate_fixture_v1
+$env:DAYMARK_REGEN_FIXTURE = "1"; cargo test -p daymark-store --test open -- --ignored --exact generate_fixture_v1
+$env:DAYMARK_REGEN_FIXTURE = "1"; cargo test -p daymark-store --test open -- --ignored --exact generate_briefing_fixture_v1
 ```
+
+`.gitignore` ignores `*.redb` except `crates/store/tests/fixtures/*.redb`, so
+new fixtures there are committed.
 
 GitHub: `crates/github/tests/client.rs` serves hand-written JSON from
 `crates/github/tests/fixtures/` (see its README for provenance) through a
