@@ -100,7 +100,12 @@ gpui-component's `Root`, as in the app.
   lands there) and Enter adds to tomorrow; Tab twice is back to "Today"; Esc
   adds nothing and hides; Enter on blank text adds nothing and the box stays;
   after Tab and Esc, the next open is empty and on "Today"; losing activation
-  hides the box and keeps the text and day for the next open.
+  drops the text and hides, and the next blind capture is saved as typed
+  (Ruling 31); Shift+Tab toggles too; a double Enter adds one task; Esc while
+  the add is on its way still adds it; text typed during the round trip is
+  kept and the box stays open; a failed add (an engine already rolled over to
+  `Date::MAX`, so Tomorrow cannot exist) stays open with the text, the day and
+  "Not added: ...", and a failure after a click-away shows the box again.
 - `runtime`: `wait_or_wake` sleeps the full wait, or ends early (and at once
   for a notification sent before it starts).
 
@@ -211,27 +216,39 @@ data folder, so Drop the test tasks afterwards.
    the tray: the monitor under the cursor), on top of every window, with a
    blinking caret. Type without clicking: the text goes into the box. The log
    has `capture shown in N ms: foreground true, focused true, alt tap false`.
-2. Press Enter. The box disappears and the keyboard is back in Notepad: keep
-   typing there without clicking. The task is in Today. If the main window is
-   open (or hidden in the tray) it shows the task without a restart.
+2. Press Enter. The box disappears and the task is in Today. If the main
+   window is open (or hidden in the tray) it shows the task without a restart.
+   From the hotkey, the keyboard is back in Notepad: keep typing there without
+   clicking. From tray, Quick add there is no window to go back to (the
+   foreground was the tray), so Windows picks one.
 3. Open the box, type, press Tab: the label beside the field says "Tomorrow"
    and the text is unchanged. Enter: the task is in Upcoming under Tomorrow.
    Tab twice goes back to "Today".
-4. Open the box, type, press Esc. Nothing is added and the keyboard is back in
-   the previous app. Open it again: the field is empty and the label says
-   "Today".
+4. Open the box, type, press Esc. Nothing is added; from the hotkey, the
+   keyboard is back in the previous app (from the tray, as in item 2). Open it
+   again: the field is empty and the label says "Today".
 5. Enter in an empty box (or one holding only spaces) does nothing; the box
    stays open.
-6. Open the box, type, then click another window. The box hides and the
-   keyboard stays where you clicked. Open it again: the text is still there.
+6. Open the box, type, press Tab, then click another window. The box hides,
+   nothing is added and the keyboard stays where you clicked. Open it again:
+   the field is empty and the label says "Today". Type and press Enter: the
+   task is saved exactly as typed, with nothing from before.
 7. While the box is open it has no taskbar button and is not in Alt+Tab.
 8. Alt+F4 in the box hides it like Esc; Daymark keeps running and the hotkey
    opens the box again.
 9. With two monitors, open the box from an app on each: it is centred on that
    app's monitor. With monitors at different scaling, it has the same size on
    both, measured in logical pixels.
-10. Press the hotkey while the box is open but another window has the focus:
-    the box takes the focus back and keeps its text.
+10. Press the hotkey while the box is open and focused: it stays open and
+    keeps its text.
+11. Switch Windows between light and dark (Settings, Personalization,
+    Colors) and open the box in each: its background, text, the "Today"
+    label (muted) and the "Tomorrow" label (orange `#FE8604` with navy text)
+    follow the mode and stay readable.
+12. Error path: an add that fails is hard to cause by hand (the headless
+    `failed_add_*` tests cover it). If one does fail, the box stays open, or
+    comes back after a click elsewhere, with the text, the day and a red
+    "Not added: ..." line instead of the hint, and nothing appears in Today.
 
 ### Icons
 

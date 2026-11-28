@@ -107,17 +107,31 @@ What the app does (`ui/capture.rs`, `window.rs`):
   there would be dropped with an error).
 - **Focus goes back.** On show the box records the foreground window, unless
   it is invisible (after tray, Quick add it is the tray's hidden window), the
-  box itself, or the taskbar or tray overflow. Enter and Esc hide the box and,
+  box itself, the taskbar or tray overflow, or the desktop (`Progman`,
+  `WorkerW`, which span the whole virtual screen and would say nothing about
+  the monitor; the box then goes on the cursor's monitor). Enter and Esc hide
+  the box and,
   if that window still exists, is visible and Windows did not already
   activate it, call `SetForegroundWindow` on it.
-- **Clicking elsewhere hides the box** and keeps its text and day for the next
-  open; the focus stays where the user clicked. Without this, a topmost box
-  would stay on screen. It only counts a deactivation after the box has been
-  active since it was shown.
+- **Clicking elsewhere works like Esc** (Ruling 31): the text is dropped, the
+  day goes back to Today and the box hides; the focus stays where the user
+  clicked. Without hiding, a topmost box would stay on screen. A kept draft
+  is not an option: focusing the field neither selects the old text nor
+  moves the caret, so a blind capture typed into it would be saved merged
+  with the draft. Only a deactivation after the box has been active since it
+  was shown counts.
 - Enter adds through `Rt::run`, with `today()` (or `today() + 1` for Tomorrow)
-  read inside the engine call. The box hides once the add succeeded; on an
-  error it stays open with the text and shows the reason. It then emits
-  `TaskAdded`, and `main.rs` reloads the main window's lists, hidden or not.
+  read inside the engine call. While the add is on its way, a second Enter
+  and Esc are ignored, and a click elsewhere hides the box but leaves the
+  text for the result. On success the box emits `TaskAdded` (`main.rs`
+  reloads the main window's lists, hidden or not), then clears and hides,
+  unless the field changed during the round trip: that text is a new task,
+  so the box stays open with it. On an error the box keeps the text and the
+  day, shows the reason, and comes back if a click had hidden it, so a failed
+  add never looks saved.
+- The Alt-tap fallback checks what `SendInput` returns and logs a warning if
+  the input was blocked. The tap reaches the current foreground app, which
+  may flash its menu bar before the box takes the foreground.
 - Measured on the development machine (debug build, 150 % scaling, hotkey
   `Ctrl+Alt+Shift+F12` sent with `SendInput`): foreground 7.5 to 9 ms after
   the keypress (about 20 to 29 ms on the first show), the log reporting

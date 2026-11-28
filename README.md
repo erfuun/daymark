@@ -48,8 +48,8 @@ small box opens on top of everything, ready for typing.
 - **Tab** switches between **Today** and **Tomorrow**; the label beside the
   field shows which.
 - **Esc** closes the box without adding anything.
-- Clicking somewhere else hides the box and keeps what you typed for next
-  time.
+- Clicking somewhere else closes the box without adding anything, like Esc.
+  The next open always starts empty, on Today.
 
 To change the hotkey, open Settings, type a new combo in **Quick-capture hotkey** (for
 example `Ctrl+Alt+Shift+F12`) and save. It works at once.
@@ -59,7 +59,7 @@ example `Ctrl+Alt+Shift+F12`) and save. It works at once.
 Default quick capture: `Ctrl+Alt+Space`. If another program already owns that
 combo, Daymark runs without a hotkey and says so in Settings and the tray
 tooltip. Pick another one in Settings (for example `Ctrl+Alt+Shift+F12`); it
-works at once. Tray, Quick add opens the box either way.
+works at once. Tray → Quick add opens the box even without a hotkey.
 
 ## Where data lives
 

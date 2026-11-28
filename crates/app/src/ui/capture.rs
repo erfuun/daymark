@@ -1,8 +1,8 @@
 //! The quick capture box (spec §8.2): a small, always-on-top window with one field.
 //!
 //! Enter adds the text to today (or tomorrow) and closes the box, Tab switches between today
-//! and tomorrow, Esc closes it without saving. Clicking elsewhere hides it and keeps the text
-//! for the next open.
+//! and tomorrow, Esc closes it without saving. Clicking elsewhere does the same as Esc, so the
+//! next open always starts empty on today and a blind capture never merges into an old draft.
 //!
 //! The window is created hidden at startup and shown on each hotkey press or tray Quick add:
 //! pre-created, it appeared about 16 ms after the keypress in the spike; created on demand it
@@ -62,7 +62,7 @@ impl Target {
 enum Hide {
     /// Esc, Alt+F4, or the task was added: give the keyboard back.
     Done,
-    /// Another window took the focus: keep the text and leave the focus where it went.
+    /// Another window took the focus: leave the focus where it went.
     Away,
 }
 
@@ -104,7 +104,7 @@ impl CaptureView {
             if window.is_window_active() {
                 this.active_since_show = true;
             } else if this.active_since_show {
-                this.hide(Hide::Away, window, cx);
+                this.blur(window, cx);
             }
         });
         CaptureView {
@@ -172,6 +172,15 @@ impl CaptureView {
         }
     }
 
+    /// Another window took the focus: like Esc, but the focus stays where the user put it.
+    /// An add on its way is left to finish: success clears the box, failure shows it again.
+    fn blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.saving {
+            self.clear(window, cx);
+        }
+        self.hide(Hide::Away, window, cx);
+    }
+
     /// Enter: add the text to the target day, then close. Blank text does nothing.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let title = self.input.read(cx).value().to_string();
@@ -181,6 +190,7 @@ impl CaptureView {
         self.saving = true;
         self.error = None;
         let (engine, target) = (self.deps.engine.clone(), self.target);
+        let submitted = title.clone();
         // The engine's today, read inside the call: the day may have moved since the box opened.
         let added = self.deps.rt.run(async move {
             let today = engine.today();
@@ -200,16 +210,26 @@ impl CaptureView {
                 match result {
                     Ok(()) => {
                         cx.emit(TaskAdded);
-                        // Cleared even if the box was hidden meanwhile, so it is never re-added.
+                        // Text typed during the round trip is a new task: keep it and stay open.
+                        // Otherwise clear, even if the box was hidden meanwhile, so the added
+                        // text is never added again.
+                        if this.input.read(cx).value() != submitted.as_str() {
+                            cx.notify();
+                            return;
+                        }
                         this.clear(window, cx);
                         if this.shown {
                             this.hide(Hide::Done, window, cx);
                         }
                     }
                     Err(e) => {
-                        // Stay open with the text, so nothing typed is lost.
+                        // Keep the text and the day and say why, so nothing typed is lost and
+                        // nobody thinks it was saved. A box hidden meanwhile comes back.
                         tracing::warn!("quick capture could not add the task: {e}");
                         this.error = Some(format!("Not added: {e}").into());
+                        if !this.shown {
+                            this.show(window, cx);
+                        }
                         cx.notify();
                     }
                 }
@@ -374,6 +394,10 @@ impl CaptureView {
     pub fn value(&self, cx: &App) -> String {
         self.input.read(cx).value().to_string()
     }
+
+    pub fn error_text(&self) -> Option<SharedString> {
+        self.error.clone()
+    }
 }
 
 #[cfg(test)]
@@ -430,7 +454,10 @@ mod tests {
     }
 
     fn open_capture(cx: &mut TestAppContext, s: &Setup) -> Opened {
-        let deps = s.deps.clone();
+        open_with(cx, s.deps.clone())
+    }
+
+    fn open_with(cx: &mut TestAppContext, deps: UiDeps) -> Opened {
         let capture = cx
             .update(|cx| CaptureWindow::open_hidden(deps, cx))
             .expect("capture window");
@@ -453,6 +480,44 @@ mod tests {
 
     fn titles(tasks: Vec<Task>) -> Vec<String> {
         tasks.into_iter().map(|t| t.title).collect()
+    }
+
+    /// Deps whose engine has already rolled over to the last day jiff can represent, so
+    /// adding to Tomorrow fails.
+    fn deps_at_last_day(s: &Setup) -> (UiDeps, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = daymark_store::Store::open(&dir.path().join("last.redb")).unwrap();
+        store.apply_rollover(jiff::civil::Date::MAX).unwrap();
+        let engine =
+            crate::engine::Engine::new(store, None, s.clock.clone(), s.deps.settings.clone());
+        let mut deps = s.deps.clone();
+        deps.engine = std::sync::Arc::new(engine);
+        (deps, dir)
+    }
+
+    impl Opened {
+        /// Runs `f` on the view in one update, without running other tasks in between.
+        fn with_view(
+            &mut self,
+            f: impl FnOnce(&mut CaptureView, &mut Window, &mut Context<CaptureView>),
+        ) {
+            let view = self.capture.view();
+            self.cx
+                .update(|window, cx| view.update(cx, |v, cx| f(v, window, cx)));
+            self.cx.run_until_parked();
+        }
+
+        fn error(&self) -> Option<SharedString> {
+            self.capture
+                .view()
+                .read_with(&self.cx, |v, _| v.error_text())
+        }
+
+        /// The box becomes the active window once shown, as on Windows.
+        fn activate(&mut self) {
+            self.cx.update(|window, _| window.activate_window());
+            self.cx.run_until_parked();
+        }
     }
 
     #[gpui::test]
@@ -558,15 +623,14 @@ mod tests {
         assert_eq!(w.value(), "next");
     }
 
+    /// Ruling 31: a draft left by a click-away never merges into the next blind capture.
     #[gpui::test]
-    async fn clicking_away_hides_and_keeps_the_draft(cx: &mut TestAppContext) {
+    async fn clicking_away_discards_the_draft(cx: &mut TestAppContext) {
         let s = setup(cx, None);
         let e = s.deps.engine.clone();
         let mut w = open_capture(cx, &s);
         w.show();
-        // On Windows the box becomes the active window once shown.
-        w.cx.update(|window, _| window.activate_window());
-        w.cx.run_until_parked();
+        w.activate();
         w.type_text("half a thought");
         w.press("tab");
 
@@ -575,7 +639,108 @@ mod tests {
         assert!(e.tasks_on(e.today()).unwrap().is_empty());
 
         w.show();
-        assert_eq!(w.value(), "half a thought");
+        assert_eq!(w.value(), "");
+        assert_eq!(w.label(), "Today");
+        w.type_text("call bank");
+        w.press("enter");
+        assert_eq!(titles(e.tasks_on(e.today()).unwrap()), ["call bank"]);
+        assert!(!w.shown());
+    }
+
+    #[gpui::test]
+    async fn double_enter_adds_once(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let e = s.deps.engine.clone();
+        let mut w = open_capture(cx, &s);
+        w.show();
+        w.type_text("call bank");
+        // Both keys arrive before the add's round trip runs.
+        w.press("enter enter");
+        assert_eq!(titles(e.tasks_on(e.today()).unwrap()), ["call bank"]);
+        assert_eq!(w.added.get(), 1);
+        assert!(!w.shown());
+    }
+
+    #[gpui::test]
+    async fn shift_tab_toggles_too(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let mut w = open_capture(cx, &s);
+        w.show();
+        w.press("shift-tab");
         assert_eq!(w.label(), "Tomorrow");
+        w.type_text("x");
+        assert_eq!(w.value(), "x", "the focus stayed in the field");
+        w.press("shift-tab");
+        assert_eq!(w.label(), "Today");
+    }
+
+    #[gpui::test]
+    async fn esc_while_saving_keeps_the_add(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let e = s.deps.engine.clone();
+        let mut w = open_capture(cx, &s);
+        w.show();
+        w.type_text("call bank");
+        w.press("enter escape");
+        assert_eq!(titles(e.tasks_on(e.today()).unwrap()), ["call bank"]);
+        assert_eq!(w.added.get(), 1);
+        assert!(!w.shown());
+        assert_eq!(w.value(), "");
+    }
+
+    #[gpui::test]
+    async fn text_typed_while_saving_is_kept(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let e = s.deps.engine.clone();
+        let mut w = open_capture(cx, &s);
+        w.show();
+        w.type_text("call bank");
+        let input = w.capture.view().read_with(&w.cx, |v, _| v.input.clone());
+        w.with_view(move |v, window, cx| {
+            v.submit(window, cx);
+            input.update(cx, |i, cx| i.set_value("book dentist", window, cx));
+        });
+        assert_eq!(titles(e.tasks_on(e.today()).unwrap()), ["call bank"]);
+        assert_eq!(w.value(), "book dentist");
+        assert!(w.shown(), "the box stays open for the new text");
+    }
+
+    #[gpui::test]
+    async fn failed_add_stays_open_with_the_error(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let (deps, _dir) = deps_at_last_day(&s);
+        let e = deps.engine.clone();
+        let mut w = open_with(cx, deps);
+        w.show();
+        w.type_text("call bank");
+        w.press("tab");
+        w.press("enter");
+        assert!(w.shown());
+        assert_eq!(w.value(), "call bank");
+        assert_eq!(w.label(), "Tomorrow");
+        assert!(w.error().is_some_and(|e| e.starts_with("Not added")));
+        assert!(e.tasks_on(e.today()).unwrap().is_empty());
+        assert_eq!(w.added.get(), 0);
+    }
+
+    #[gpui::test]
+    async fn failed_add_after_click_away_shows_the_box_again(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let (deps, _dir) = deps_at_last_day(&s);
+        let mut w = open_with(cx, deps);
+        w.show();
+        w.activate();
+        w.type_text("call bank");
+        w.press("tab");
+        // Enter, then a click elsewhere before the add comes back.
+        w.with_view(|v, window, cx| {
+            v.submit(window, cx);
+            v.blur(window, cx);
+        });
+        assert!(w.shown(), "the failure is not left in a hidden box");
+        assert_eq!(w.value(), "call bank");
+        assert_eq!(w.label(), "Tomorrow");
+        assert!(w.error().is_some());
+        assert_eq!(w.added.get(), 0);
     }
 }

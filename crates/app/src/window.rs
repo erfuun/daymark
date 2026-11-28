@@ -65,8 +65,9 @@ pub fn show_window(window: &mut Window) {
 }
 
 /// The foreground window, if it is one the keyboard should go back to when the capture box
-/// closes: visible, not `popup` itself, and not the taskbar or the tray. After tray menu,
-/// Quick add the foreground is usually the tray's own hidden window, which is skipped too.
+/// closes: visible, not `popup` itself, and not the taskbar, the tray or the desktop. After
+/// tray menu, Quick add the foreground is usually the tray's own hidden window, which is
+/// skipped too. With no such window the box is placed on the cursor's monitor.
 pub fn previous_foreground(popup: HWND) -> Option<HWND> {
     // SAFETY: plain queries; every handle is checked by the calls that take it.
     unsafe {
@@ -77,11 +78,15 @@ pub fn previous_foreground(popup: HWND) -> Option<HWND> {
         let mut class = [0u16; 64];
         let len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
         let class = String::from_utf16_lossy(&class[..len]);
-        const SHELL_CLASSES: [&str; 4] = [
+        // The desktop (Progman, WorkerW) spans the whole virtual screen, so it says nothing
+        // about which monitor the user is on.
+        const SHELL_CLASSES: [&str; 6] = [
             "Shell_TrayWnd",
             "Shell_SecondaryTrayWnd",
             "NotifyIconOverflowWindow",
             "TopLevelWindowForOverflowXamlIsland",
+            "Progman",
+            "WorkerW",
         ];
         if SHELL_CLASSES.contains(&class.as_str()) {
             return None;
@@ -240,13 +245,22 @@ fn alt_tap() {
             },
         },
     };
+    // Press and release in one call, so nothing can come between them. The tap goes to the
+    // current foreground app, which may see a bare Alt press (a menu bar can flash) before
+    // the popup takes the foreground.
     let inputs = [key(0), key(KEYEVENTF_KEYUP)];
     // SAFETY: a valid array of keyboard inputs.
-    unsafe {
+    let sent = unsafe {
         SendInput(
             inputs.len() as u32,
             inputs.as_ptr(),
             size_of::<INPUT>() as i32,
         )
     };
+    if sent as usize != inputs.len() {
+        tracing::warn!(
+            "the Alt tap was blocked ({sent} of {} inputs sent)",
+            inputs.len()
+        );
+    }
 }
