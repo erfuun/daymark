@@ -95,10 +95,14 @@ fn main() {
     };
     tracing::info!("Daymark Desktop {} starting", env!("CARGO_PKG_VERSION"));
 
+    let loaded = load_settings(&paths.settings);
+    // Decided before the settings move into shared state: a file that could not be used leaves
+    // the Run value as it is (the defaults would turn Start with Windows back on).
+    let autostart = autostart::startup_autostart(&loaded, cfg!(not(debug_assertions)));
     let LoadedSettings {
         settings,
         error: settings_error,
-    } = load_settings(&paths.settings);
+    } = loaded;
 
     let store = match Store::open(&paths.db) {
         Ok(store) => store,
@@ -117,8 +121,6 @@ fn main() {
     let hotkey = settings.hotkey.clone();
     // Started by the Run entry at login: stay in the tray until the user opens the window.
     let start_hidden = autostart::launched_at_login(std::env::args());
-    #[cfg_attr(debug_assertions, allow(unused_variables))]
-    let autostart = settings.autostart;
     let settings = Arc::new(RwLock::new(settings));
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     // GitHub is connected once token discovery finishes on the runtime (see `start_engine`).
@@ -137,9 +139,16 @@ fn main() {
     };
     let hotkey_error = shell.startup_hotkey_error().map(str::to_string);
 
-    #[cfg(not(debug_assertions))]
-    if let Err(e) = autostart::set_autostart(autostart) {
-        tracing::warn!("{e}");
+    match autostart {
+        Some(enabled) => {
+            if let Err(e) = autostart::set_autostart(enabled) {
+                tracing::warn!("{e}");
+            }
+        }
+        None if settings_error.is_some() => {
+            tracing::warn!("settings file not used: Start with Windows left as it is")
+        }
+        None => {}
     }
 
     let problems = Problems {

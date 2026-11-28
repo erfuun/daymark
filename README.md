@@ -188,8 +188,9 @@ works at once. Tray → Quick add opens the box even without a hotkey.
 - Logs: `%LOCALAPPDATA%\Daymark\logs\`
 
 If `settings.toml` has a mistake, Daymark leaves the file as it is, runs on
-the defaults and shows the error in Settings. The first save from Settings
-copies the broken file to `settings.toml.bak` first. Release builds start with
+the defaults and shows the error in Settings. It leaves Start with Windows as
+it was until the file is fixed or saved from Settings. The first save from
+Settings copies the broken file to `settings.toml.bak` first. Release builds start with
 Windows, in the tray with no window (the `Daymark Desktop` entry under
 `HKCU\...\CurrentVersion\Run`); turn off Start with Windows in Settings (or
 set `autostart = false`) to stop that. If

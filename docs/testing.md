@@ -62,7 +62,8 @@ no cache.
 The shell's pure parts are unit-tested in `crates/app`: settings file load and
 save (`settings_file`), paths (`paths`), the log filter (`logging`, which
 asserts the HTTP crates stay off at every level), hotkey parsing with its
-fallback and the tray tooltip (`shell`), the Run-value decision and the
+fallback and the tray tooltip (`shell`), the Run-value decision, the startup
+autostart decision (skipped when the settings file failed to load) and the
 `--autostart` flag (`autostart`), the tokio bridge including a panicking task
 (`runtime`) and the
 single-instance mutex and show-window event (`single_instance`, with
@@ -252,7 +253,9 @@ example `Ctrl+Alt+Shift+F12`, and save.
    it. Disable Daymark in Task Manager's Startup apps, quit and relaunch: it
    stays disabled (Daymark never touches `Explorer\StartupApproved\Run`).
    Running `daymark.exe --autostart` starts in the tray with no window; tray
-   Open shows it.
+   Open shows it. Turn Start with Windows off, quit, break `settings.toml`
+   (for example `day_start_hour = = 3`) and launch: the Run value stays
+   absent and the log says `Start with Windows left as it is`.
 7. A log file `daymark.<date>.log` exists under
    `%LOCALAPPDATA%\Daymark\logs` and contains no `gho_` and no
    `authorization`.

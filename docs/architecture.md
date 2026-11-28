@@ -209,7 +209,10 @@ While GitHub is not connected the board loop waits for "Try again" instead.
 Starting the tick after discovery means a
 briefing built at startup can include merged PRs.
 
-In release builds, startup also calls `set_autostart(settings.autostart)`. It
+In release builds, startup also calls `set_autostart(settings.autostart)`,
+unless `settings.toml` could not be used: the defaults then in effect say
+`autostart = true`, which is not the user's choice, so the Run value is left
+as it is (`autostart::startup_autostart` makes that call). It
 manages only the `Daymark Desktop` value under
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (through
 `windows-registry`): enabled, it writes `"<exe>" --autostart` when the value is

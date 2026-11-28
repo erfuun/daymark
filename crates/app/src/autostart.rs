@@ -6,6 +6,8 @@
 
 use windows_registry::CURRENT_USER;
 
+use crate::settings_file::LoadedSettings;
+
 /// The registry value name.
 const ENTRY_NAME: &str = "Daymark Desktop";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -46,6 +48,16 @@ pub fn launched_at_login(args: impl IntoIterator<Item = String>) -> bool {
     args.into_iter().skip(1).any(|a| a == AUTOSTART_ARG)
 }
 
+/// What startup does with the Run value: `Some(enabled)` to apply the setting, `None` to leave
+/// the registry alone.
+///
+/// Debug builds never touch it. Neither does a start whose settings file could not be used:
+/// the settings in effect are then the defaults (`autostart = true`), not the user's choice,
+/// so applying them could silently turn Start with Windows back on.
+pub fn startup_autostart(loaded: &LoadedSettings, release: bool) -> Option<bool> {
+    (release && loaded.error.is_none()).then_some(loaded.settings.autostart)
+}
+
 /// Adds, updates or removes the Run value for the running executable. Writes only when the
 /// value is missing or holds another command.
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
@@ -81,6 +93,8 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use daymark_core::{Settings, SettingsError};
+
     use super::*;
 
     const CMD: &str = r#""C:\Daymark\daymark.exe" --autostart"#;
@@ -109,6 +123,35 @@ mod tests {
         assert_eq!(autostart_action(Some(CMD), CMD, false), Action::Delete);
         assert_eq!(autostart_action(Some("other"), CMD, false), Action::Delete);
         assert_eq!(autostart_action(None, CMD, false), Action::Keep);
+    }
+
+    fn loaded(autostart: bool, error: Option<SettingsError>) -> LoadedSettings {
+        LoadedSettings {
+            settings: Settings {
+                autostart,
+                ..Settings::default()
+            },
+            error,
+        }
+    }
+
+    #[test]
+    fn startup_applies_the_setting_in_release_only() {
+        assert_eq!(startup_autostart(&loaded(true, None), true), Some(true));
+        assert_eq!(startup_autostart(&loaded(false, None), true), Some(false));
+        assert_eq!(startup_autostart(&loaded(true, None), false), None);
+        assert_eq!(startup_autostart(&loaded(false, None), false), None);
+    }
+
+    #[test]
+    fn startup_leaves_the_run_value_alone_when_settings_failed_to_load() {
+        let bad = SettingsError::Parse("expected `=`".into());
+        // The defaults stand in for the file and say autostart = true: not the user's choice.
+        assert_eq!(
+            startup_autostart(&loaded(true, Some(bad.clone())), true),
+            None
+        );
+        assert_eq!(startup_autostart(&loaded(true, Some(bad)), false), None);
     }
 
     #[test]
