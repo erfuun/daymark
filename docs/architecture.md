@@ -19,12 +19,45 @@ daymark/
                `FakeGitHub` for app tests.
     app/       GPUI binary (`daymark.exe`): windows, views, tray/hotkey
                thread, poller, autostart.
+  xtask/       `cargo xtask icons`: regenerates the app icons.
   docs/        architecture, decisions, specs, testing
 ```
 
 Dependency direction: `app -> {core, store, github}`, `store -> core`,
 `github -> core`. `core` depends on nothing internal. A `gitscan` crate is
 planned for v2 (see ADR 0004).
+
+## Overview
+
+```
+ daymark-app (daymark.exe)
+ +----------------------------------------------------------------------+
+ | shell thread ("shell")              GPUI main thread                 |
+ |   tray icon, tray menu,   ShellEvent  windows, views, models         |
+ |   global hotkey, own      ----------> (a foreground task receives)   |
+ |   message loop            async_channel  MainWindow, CaptureWindow,  |
+ |                                          BoardModel, ...             |
+ |                                              |  ^                    |
+ |                                  Rt::run     |  | oneshot result     |
+ |                                              v  |                    |
+ |                       tokio runtime thread (2 workers)               |
+ |                         Engine                                       |
+ |                           |-- daymark-store   (redb, migrations)     |
+ |                           |-- daymark-github  (GitHubSource:         |
+ |                           |                    octocrab + `gh`)      |
+ |                           `-- daymark-core    (types, rollover,      |
+ |                                                briefing, Clock)      |
+ +----------------------------------------------------------------------+
+        |                    |                          |
+   %APPDATA%\Daymark   %LOCALAPPDATA%\Daymark      api.github.com
+   daymark.redb         logs\                        (read only)
+   settings.toml
+```
+
+The GPUI main thread never blocks on I/O: views call the engine through
+`Rt::run`, and the engine reaches the store and GitHub on the tokio runtime.
+The shell thread only forwards events. `xtask` is a separate workspace member
+for `cargo xtask icons` and is not part of the app.
 
 ## Threads and event flow
 

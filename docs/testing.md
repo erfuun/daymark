@@ -72,11 +72,11 @@ suite creates a tray icon, registers a hotkey or touches the registry.
 ## UI tests
 
 `crates/app/src/ui` is tested with `#[gpui::test]` on GPUI's headless test
-platform. `tasks_view::tests::setup` builds an engine without GitHub over a
-temp store and `FakeClock`, an inline `Rt` (`Rt::inline()`, so no tokio
-runtime or `allow_parking` is needed and the tests are deterministic) and a
-`FakeHooks` that records hotkey and autostart calls. It lives in
-`crates/app/src/ui/test_support.rs` (test builds only). Views open inside
+platform. `test_support::setup` (in `crates/app/src/ui/test_support.rs`, test builds
+only) builds an engine without GitHub over a temp store and `FakeClock`, an
+inline `Rt` (`Rt::inline()`, so no tokio runtime or `allow_parking` is needed
+and the tests are deterministic) and a `FakeHooks` that records hotkey and
+autostart calls. `setup_with_github` adds a `FakeGitHub`. Views open inside
 gpui-component's `Root`, as in the app.
 
 - `tasks_view`: adding from the Today field by typing and pressing Enter,

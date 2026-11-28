@@ -18,6 +18,14 @@
 - `gpui-pre`, `gpui-pre-platform` and `gpui-component` are pinned with `=`
   versions and upgraded together (ADR 0003).
 
+## Releases
+
+Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`: it builds
+`daymark.exe` in release mode and publishes
+`daymark-<tag>-windows-x64.zip` (the exe, `README.md` and `LICENSE`) on a
+GitHub release. Before tagging, set the version once in the root
+`Cargo.toml` (`[workspace.package]`) and add the entry to `CHANGELOG.md`.
+
 ## Icons
 
 The app icons are generated with `cargo xtask icons` from two sources:
@@ -27,10 +35,33 @@ and the 16 px tray icon). Both are the user's files: never edit them. The
 outputs are committed. Rerun the xtask only when a source changes, and never
 edit the generated PNG or ICO files by hand.
 
+## Changing stored types
+
+Postcard is not self-describing, so changing any serialized core type (`Task`,
+`Briefing`, `BoardSnapshot` and the like) requires a schema bump and a
+migration. A cached value that fails to decode is treated as a cache miss,
+never an error.
+
 ## Adding a migration
 
-To be written when the store lands.
+1. Bump `SCHEMA_VERSION` in `crates/store/src/lib.rs`.
+2. Append a step to `MIGRATIONS` in `crates/store/src/migrate.rs`.
+   `MIGRATIONS[i]` takes version `i` to `i + 1`.
+3. Add a `vN.redb` fixture under `crates/store/tests/fixtures/` (the version
+   you are migrating to, written by the code as it stood before the change)
+   and a test in `crates/store/tests/open.rs` that opens it. See "Fixtures"
+   in `docs/testing.md`.
 
 ## Adding a data source
 
-To be written when the GitHub source lands.
+1. Core types: put the data's types in `daymark-core`.
+2. Trait: define it in its own crate, as `GitHubSource` is in
+   `daymark-github`.
+3. Fake: give that crate a `fake` feature with a settable in-memory
+   implementation for app tests. No test calls a real service.
+4. Engine method: add the call to the engine in `crates/app/src/engine`,
+   with a headless test against the fake.
+5. View: show it in a view under `crates/app/src/ui`, with a
+   `#[gpui::test]` using `test_support`.
+
+Update README, `docs/architecture.md` and `docs/testing.md` as you go.

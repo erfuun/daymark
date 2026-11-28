@@ -4,6 +4,7 @@ description = "Daymark domain types and pure logic (no I/O, no UI)."
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 serde = { workspace = true }

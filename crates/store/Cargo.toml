@@ -4,6 +4,7 @@ description = "Daymark redb-backed typed store, index tables and migrations."
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 daymark-core = { workspace = true }

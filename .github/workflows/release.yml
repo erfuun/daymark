@@ -1,0 +1,40 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      # rust-toolchain.toml in the repo root pins the channel, target and components.
+      - name: Install the pinned toolchain
+        shell: pwsh
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release -p daymark-app
+      - name: Package
+        shell: pwsh
+        run: |
+          $dir = "daymark-${{ github.ref_name }}-windows-x64"
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item target/release/daymark.exe, README.md, LICENSE $dir
+          Compress-Archive -Path "$dir/*" -DestinationPath "$dir.zip"
+      - name: Create the GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ github.ref_name }}" "daymark-${{ github.ref_name }}-windows-x64.zip" `
+            --title "Daymark Desktop ${{ github.ref_name }}" `
+            --generate-notes

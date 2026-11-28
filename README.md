@@ -5,11 +5,21 @@
 **Own your day.**
 
 Daymark is a Windows tray app for the day's tasks, a morning briefing and a
-GitHub board. This README is a skeleton; later tasks fill in each section.
+GitHub board. It runs on Windows 11 and sits in the tray; nothing is ever
+written to GitHub.
 
 ## Install
 
-To be written.
+1. Download `daymark-<tag>-windows-x64.zip` from the project's GitHub
+   Releases page (`<tag>` is the version, for example `v0.1.0`).
+2. Unzip it anywhere you like. It holds `daymark.exe`, this README and the
+   licence. There is no installer.
+3. Run `daymark.exe`. A tray icon appears (it may be in the ^ overflow) and
+   the main window opens.
+
+Keep `daymark.exe` where it is once you have run it: Start with Windows
+(on by default) records its path. If you move the file, run it once from
+the new place and it updates the entry.
 
 ## First run (gh login)
 
@@ -149,6 +159,21 @@ Deploys says "Add repos to watch in Settings". A repository that is not
 written as `owner/name` is named there ("Invalid repo 'x' in Settings"). Saving the list in Settings
 refreshes the board straight away.
 
+### Settings
+
+Open **Settings** in the sidebar. Changes apply when you save, without a
+restart.
+
+- **Quick-capture hotkey**: default `Ctrl+Alt+Space` (see Hotkeys below).
+- **Day start**: the hour a new day begins, 0 to 23. Default 4, which is
+  04:00 local time. Rollover and the briefing follow it.
+- **GitHub poll interval**: seconds between board refreshes. Default 180,
+  minimum 60.
+- **Watched repositories**: the deploy workflows to show (see above).
+- **Start with Windows**: on by default in release builds.
+
+The same values live in `settings.toml` (see Where data lives).
+
 ## Hotkeys
 
 Default quick capture: `Ctrl+Alt+Space`. If another program already owns that
@@ -170,7 +195,22 @@ Windows, in the tray with no window (the `Daymark Desktop` entry under
 set `autostart = false`) to stop that. If
 you disable Daymark in Task Manager's Startup apps instead, it stays disabled.
 
+## Uninstall
+
+1. In Settings, turn off **Start with Windows**.
+2. Right-click the tray icon and choose **Quit**.
+3. Delete the folders Daymark made:
+   - `%APPDATA%\Daymark` (your tasks, briefings and `settings.toml`)
+   - `%LOCALAPPDATA%\Daymark` (the logs)
+4. Delete `daymark.exe`.
+
+Deleting `%APPDATA%\Daymark` removes your tasks for good.
+
 ## Development
 
 See [CONTRIBUTING.md](CONTRIBUTING.md), [docs/architecture.md](docs/architecture.md)
 and [docs/testing.md](docs/testing.md).
+
+## License
+
+Daymark is released under the [MIT License](LICENSE).
