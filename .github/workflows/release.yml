@@ -26,7 +26,8 @@ jobs:
       - name: Package
         shell: pwsh
         run: |
-          $dir = "daymark-${{ github.ref_name }}-windows-x64"
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          $dir = "Daymark-Desktop-$version-windows-x64"
           New-Item -ItemType Directory $dir | Out-Null
           Copy-Item target/release/daymark.exe, README.md, LICENSE $dir
           Compress-Archive -Path "$dir/*" -DestinationPath "$dir.zip"
@@ -35,6 +36,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${{ github.ref_name }}" "daymark-${{ github.ref_name }}-windows-x64.zip" `
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          gh release create "${{ github.ref_name }}" "Daymark-Desktop-$version-windows-x64.zip" `
             --title "Daymark Desktop ${{ github.ref_name }}" `
             --generate-notes

@@ -22,8 +22,8 @@
 
 Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`: it builds
 `daymark.exe` in release mode and publishes
-`daymark-<tag>-windows-x64.zip` (the exe, `README.md` and `LICENSE`) on a
-GitHub release. Before tagging, set the version once in the root
+`Daymark-Desktop-<version>-windows-x64.zip` (the exe, `README.md` and `LICENSE`; `<version>` is the tag without the
+`v`) on a GitHub release. Before tagging, set the version once in the root
 `Cargo.toml` (`[workspace.package]`) and add the entry to `CHANGELOG.md`.
 
 ## Icons
