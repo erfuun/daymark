@@ -33,7 +33,7 @@ pub enum RolloverOutcome {
 }
 
 /// `yyyymmdd` as an `i32`, the day component of the index key.
-fn day_key(d: Date) -> i32 {
+pub(crate) fn day_key(d: Date) -> i32 {
     i32::from(d.year()) * 10_000 + i32::from(d.month()) * 100 + i32::from(d.day())
 }
 

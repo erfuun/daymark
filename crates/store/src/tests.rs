@@ -155,3 +155,118 @@ fn failed_migration_step_keeps_previous_version() {
         "the failed step's table must not exist"
     );
 }
+
+mod index_invariant {
+    use std::collections::BTreeSet;
+
+    use daymark_core::{Task, TaskId};
+    use jiff::civil::{date, Date};
+    use jiff::Timestamp;
+    use proptest::prelude::*;
+    use redb::{ReadableDatabase, ReadableTable};
+
+    use crate::schema::{TASKS, TASKS_BY_DAY};
+    use crate::tasks::day_key;
+    use crate::Store;
+
+    /// The index must hold exactly one key per task row, equal to the key
+    /// derived from that row's own day, position and id.
+    fn assert_index_exact(s: &Store) {
+        let rx = s.db().begin_read().unwrap();
+        let mut expected = BTreeSet::new();
+        for e in rx.open_table(TASKS).unwrap().iter().unwrap() {
+            let (_, v) = e.unwrap();
+            let t: Task = postcard::from_bytes(v.value()).unwrap();
+            expected.insert((day_key(t.day), t.position, *t.id.0.as_bytes()));
+        }
+        let mut actual = BTreeSet::new();
+        let mut count = 0;
+        for e in rx.open_table(TASKS_BY_DAY).unwrap().iter().unwrap() {
+            let (k, _) = e.unwrap();
+            let (d, p, id) = k.value();
+            actual.insert((d, p, *id));
+            count += 1;
+        }
+        assert_eq!(count, actual.len(), "duplicate index keys");
+        assert_eq!(actual, expected);
+    }
+
+    fn day_of(n: u8) -> Date {
+        date(2026, 11, 27 + i8::try_from(n).unwrap())
+    }
+
+    fn task(day: Date, pos: u32) -> Task {
+        Task::new(
+            "t",
+            day,
+            pos,
+            Timestamp::from_second(1_800_000_000).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn reinserting_same_id_leaves_one_entry_at_second_day() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(&d.path().join("x.redb")).unwrap();
+        let mut t = task(day_of(0), 0);
+        s.insert_task(&t).unwrap();
+        t.day = day_of(1);
+        t.position = 3;
+        s.insert_task(&t).unwrap();
+        assert_index_exact(&s);
+        assert!(s.tasks_on(day_of(0)).unwrap().is_empty());
+        assert_eq!(s.tasks_on(day_of(1)).unwrap(), vec![t]);
+    }
+
+    #[derive(Debug, Clone)]
+    enum Op {
+        Insert(u8),
+        Update(usize, u8, u32),
+        Move(usize, u8, u32),
+        Rollover(u8),
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            (0u8..3).prop_map(Op::Insert),
+            (any::<usize>(), 0u8..3, 0u32..6).prop_map(|(i, d, p)| Op::Update(i, d, p)),
+            (any::<usize>(), 0u8..3, 0u32..8).prop_map(|(i, d, p)| Op::Move(i, d, p)),
+            (0u8..3).prop_map(Op::Rollover),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn index_keys_match_rows_after_random_ops(ops in proptest::collection::vec(op(), 1..14)) {
+            let d = tempfile::tempdir().unwrap();
+            let s = Store::open(&d.path().join("x.redb")).unwrap();
+            let mut ids: Vec<TaskId> = Vec::new();
+            for op in ops {
+                match op {
+                    Op::Insert(day) => {
+                        let t = task(day_of(day), s.next_position(day_of(day)).unwrap());
+                        ids.push(t.id);
+                        s.insert_task(&t).unwrap();
+                    }
+                    Op::Update(i, day, pos) if !ids.is_empty() => {
+                        let mut t = s.get_task(ids[i % ids.len()]).unwrap().unwrap();
+                        t.day = day_of(day);
+                        t.position = pos;
+                        s.update_task(&t).unwrap();
+                    }
+                    Op::Move(i, day, pos) if !ids.is_empty() => {
+                        s.move_task(ids[i % ids.len()], day_of(day), pos).unwrap();
+                    }
+                    Op::Rollover(day) => {
+                        s.apply_rollover(day_of(day)).unwrap();
+                    }
+                    _ => {}
+                }
+                assert_index_exact(&s);
+            }
+        }
+    }
+}

@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use daymark_core::Task;
+use daymark_core::{Task, TaskStatus};
 use daymark_store::{Store, StoreError, SCHEMA_VERSION};
 use jiff::civil::{date, Date};
 use jiff::Timestamp;
@@ -73,10 +73,29 @@ fn opens_v1_fixture() {
     let s = Store::open(&p).unwrap();
     assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
     let tasks = s.tasks_on(fixture_day()).unwrap();
-    assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].title, "Fixture task");
-    assert_eq!(s.get_task(tasks[0].id).unwrap(), Some(tasks[0].clone()));
+    assert_eq!(tasks.len(), 2);
+    let open = &tasks[0];
+    assert_eq!(open.title, "Fixture task");
+    assert_eq!(open.notes.as_deref(), Some("Fixture notes"));
+    assert_eq!(open.link.as_deref(), Some("https://example.com/fixture"));
+    assert_eq!(
+        (open.status, open.position, open.carried_over),
+        (TaskStatus::Open, 0, 0)
+    );
+    assert_eq!(open.completed_at, None);
+    let done = &tasks[1];
+    assert_eq!(done.title, "Fixture done task");
+    assert_eq!((done.status, done.position), (TaskStatus::Done, 1));
+    assert_eq!(
+        done.completed_at,
+        Some(Timestamp::from_second(1_800_000_500).unwrap())
+    );
+    assert_eq!(s.get_task(open.id).unwrap().as_ref(), Some(open));
+    assert_eq!(s.get_task(done.id).unwrap().as_ref(), Some(done));
     assert_eq!(s.last_rollover_day().unwrap(), Some(fixture_day()));
+    let from = Timestamp::from_second(1_800_000_000).unwrap();
+    let to = Timestamp::from_second(1_800_001_000).unwrap();
+    assert_eq!(s.completed_between(from, to).unwrap(), vec![done.clone()]);
 }
 
 /// Regenerates the frozen v1 fixture. Refuses to overwrite an existing file
@@ -84,7 +103,8 @@ fn opens_v1_fixture() {
 /// it. Run with:
 ///   DAYMARK_REGEN_FIXTURE=1 cargo test -p daymark-store -- --ignored generate_fixture_v1
 ///
-/// The fixture holds one task plus meta. It has no briefing yet: the briefing
+/// The fixture holds an open task (notes and link), a done task
+/// (`completed_at`) and `last_rollover_day`. It has no briefing yet: the briefing
 /// API arrives in Task 8, which must extend this fixture only through a new
 /// version (v1 stays frozen once committed).
 #[test]
@@ -103,8 +123,14 @@ fn generate_fixture_v1() {
     fs::create_dir_all(target.parent().unwrap()).unwrap();
     let s = Store::open(&target).unwrap();
     let created = Timestamp::from_second(1_800_000_000).unwrap();
-    let task = Task::new("Fixture task", fixture_day(), 0, created).unwrap();
-    s.insert_task(&task).unwrap();
+    let mut open = Task::new("Fixture task", fixture_day(), 0, created).unwrap();
+    open.notes = Some("Fixture notes".into());
+    open.link = Some("https://example.com/fixture".into());
+    s.insert_task(&open).unwrap();
+    let mut done = Task::new("Fixture done task", fixture_day(), 1, created).unwrap();
+    done.status = TaskStatus::Done;
+    done.completed_at = Some(Timestamp::from_second(1_800_000_500).unwrap());
+    s.insert_task(&done).unwrap();
     // Records last_rollover_day in meta; nothing is before the fixture day.
     s.apply_rollover(fixture_day()).unwrap();
 }
