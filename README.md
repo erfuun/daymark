@@ -64,6 +64,38 @@ small box opens on top of everything, ready for typing.
 To change the hotkey, open Settings, type a new combo in **Quick-capture hotkey** (for
 example `Ctrl+Alt+Shift+F12`) and save. It works at once.
 
+### Morning briefing & wrap-up
+
+From the second day you use it, Daymark builds a briefing when a new day
+starts: at the day start (04:00 by default) if it is running, or when it next
+starts. The briefing covers everything since the previous one:
+
+- **Done**: tasks you finished.
+- **Merged**: your pull requests that merged.
+- **Carried over**: open tasks moved onto today, with how many times each
+  has moved (`×N`).
+- **Today**: today's open tasks.
+- **Waiting on you**: how many items wait on you, and how many of your PRs
+  are failing CI.
+
+Daymark never pops up for it. If the window is open, it switches to the
+briefing. If the window is in the tray, the briefing is the first thing you
+see the next time you open it.
+
+- **Dismiss** goes to Today.
+- **Copy as Markdown** puts the briefing on the clipboard as Markdown and
+  says "Copied".
+- **Briefings** in the sidebar lists past briefings, newest first. Click
+  one to read it.
+- **Wrap up day**, at the top of Today, shows the same summary for today so
+  far. It is labelled "Wrap-up so far (not saved)" and is not kept; Copy as
+  Markdown works on it too.
+
+If GitHub cannot be reached when the briefing is built, the briefing still
+appears, built from your tasks. Merged, and Waiting on you when nothing
+about it is known, say "GitHub unavailable". A past briefing that cannot be
+read shows an error in its place, and the list stays.
+
 ### GitHub board
 
 - **Waiting on you**: open pull requests that ask for your review, and open

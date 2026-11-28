@@ -1,10 +1,11 @@
-//! The main window's views (the sidebar, Today with Done today, Upcoming, the GitHub board and
-//! Settings) and the quick capture box.
+//! The main window's views (the sidebar, Today with Done today, Upcoming, the GitHub board, the
+//! briefing screen with its history, and Settings) and the quick capture box.
 //!
 //! Views never touch the engine on the UI thread. Every read and write goes through
 //! [`Rt::run`]; the views re-read their data after each change and after each day tick.
 
 mod board;
+mod briefing;
 mod capture;
 mod gh_setup;
 mod main_window;
@@ -29,6 +30,7 @@ use crate::engine::Engine;
 use crate::runtime::Rt;
 
 pub use board::{tray_tooltip, BoardModel};
+pub use briefing::BriefingInbox;
 pub use capture::{CaptureWindow, TaskAdded};
 pub use gh_setup::connect_github;
 pub use main_window::MainWindow;
@@ -77,6 +79,8 @@ pub struct UiDeps {
     pub board: Entity<BoardModel>,
     /// How "Try again" on the GitHub setup screen connects.
     pub connect_gh: GhConnector,
+    /// A new day's briefing waiting for the main window, and whether that window is on screen.
+    pub inbox: Entity<BriefingInbox>,
 }
 
 /// Problems found at startup (or later) that the user should know about.

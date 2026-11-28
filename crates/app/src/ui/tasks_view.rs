@@ -9,7 +9,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use daymark_core::{Task, TaskId, TaskStatus};
-use gpui::{div, prelude::*, px, Context, Entity, SharedString, Subscription, Window};
+use gpui::{
+    div, prelude::*, px, Context, Entity, EventEmitter, SharedString, Subscription, Window,
+};
+use gpui_component::button::Button;
 use gpui_component::calendar::{Date as PickedDate, Matcher};
 use gpui_component::date_picker::{DatePickerEvent, DatePickerState};
 use gpui_component::input::{Input, InputEvent, InputState, TextareaState};
@@ -31,6 +34,9 @@ pub enum TasksMode {
     /// The next days, grouped by day.
     Upcoming,
 }
+
+/// Emitted by **Wrap up day** in Today's header. The main window shows the wrap-up.
+pub struct WrapUpRequested;
 
 /// What the view shows, read from the engine in one go.
 #[derive(Debug, Clone, Default)]
@@ -128,6 +134,8 @@ pub struct TasksView {
     error: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
 }
+
+impl EventEmitter<WrapUpRequested> for TasksView {}
 
 impl TasksView {
     /// Creates the view and starts loading its data.
@@ -462,7 +470,19 @@ impl TasksView {
         let done_count = self.snapshot.done.len();
         v_flex()
             .gap_2()
-            .child(heading("Today", today))
+            .child(
+                h_flex()
+                    .items_center()
+                    .child(heading("Today", today))
+                    .child(div().flex_1())
+                    .child(
+                        div().debug_selector(|| "wrap-up".into()).child(
+                            Button::new("wrap-up")
+                                .label("Wrap up day")
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(WrapUpRequested))),
+                        ),
+                    ),
+            )
             .child(Input::new(&self.add_input))
             .child(
                 v_flex()

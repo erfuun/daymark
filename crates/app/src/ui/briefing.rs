@@ -1,0 +1,1078 @@
+//! The briefing screen: a briefing with the same sections as its Markdown (Done, Merged,
+//! Carried over, Today, Waiting on you), **Copy as Markdown** and **Dismiss**, beside the list of
+//! stored briefings, newest first. **Wrap up day** (in Today's header) shows today so far in the
+//! same view, unsaved.
+//!
+//! A new day's briefing goes through [`BriefingInbox`] (Ruling 34). It never shows or raises
+//! the window itself: an open window switches to it, and a hidden one (in the tray, or not yet
+//! created after a login start) opens on it the next time it is shown.
+
+use std::time::Duration;
+
+use daymark_core::{briefing_markdown, Briefing};
+use gpui::{
+    div, prelude::*, px, ClipboardItem, Context, EventEmitter, FontWeight, SharedString, Task,
+    Window,
+};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::{h_flex, v_flex, ActiveTheme as _};
+use jiff::civil::Date;
+
+use super::UiDeps;
+
+/// How long "Copied" shows after Copy as Markdown.
+const COPIED_FOR: Duration = Duration::from_secs(2);
+/// Where GitHub data is missing; `briefing_markdown` writes it as `_GitHub unavailable_`.
+const UNAVAILABLE: &str = "GitHub unavailable";
+/// The wrap-up's title. It is never stored.
+const WRAP_UP_TITLE: &str = "Wrap-up so far (not saved)";
+/// Shown while no briefing is stored yet.
+const NOTHING_YET: &str = "No briefing yet. One is built when the next day starts. \
+                           Wrap up day, in Today, shows today so far.";
+
+/// The heading over a briefing.
+fn briefing_title(briefing: &Briefing, kind: BriefingKind) -> String {
+    match kind {
+        BriefingKind::Saved => format!("Briefing — {}", briefing.day),
+        BriefingKind::WrapUp => WRAP_UP_TITLE.to_string(),
+    }
+}
+
+/// A new day's briefing on its way to the main window, and whether that window is on screen.
+///
+/// main.rs calls [`new_briefing`](Self::new_briefing) from the tick loop and
+/// [`set_main_visible`](Self::set_main_visible) when it shows the window; the window's close
+/// handler marks it hidden. `MainWindow` observes it and takes the briefing once both hold.
+#[derive(Debug, Default)]
+pub struct BriefingInbox {
+    pending: Option<Briefing>,
+    main_visible: bool,
+}
+
+impl BriefingInbox {
+    /// A new day's briefing was built. It waits here until the main window is on screen.
+    pub fn new_briefing(&mut self, briefing: Briefing, cx: &mut Context<Self>) {
+        self.pending = Some(briefing);
+        cx.notify();
+    }
+
+    /// The main window was shown (`true`) or hidden to the tray (`false`).
+    pub fn set_main_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.main_visible = visible;
+        cx.notify();
+    }
+
+    /// Hands the waiting briefing over, if the main window is on screen.
+    pub(super) fn take_if_visible(&mut self) -> Option<Briefing> {
+        if self.main_visible {
+            self.pending.take()
+        } else {
+            None
+        }
+    }
+
+    /// Forgets the waiting briefing (Dismiss).
+    pub(super) fn clear(&mut self) {
+        self.pending = None;
+    }
+}
+
+#[cfg(test)]
+impl BriefingInbox {
+    /// Whether the main window is on screen.
+    pub fn main_visible(&self) -> bool {
+        self.main_visible
+    }
+
+    /// The briefing waiting for the main window, if any.
+    pub fn pending(&self) -> Option<&Briefing> {
+        self.pending.as_ref()
+    }
+}
+
+/// What a section says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Body {
+    /// One line per item.
+    Lines(Vec<String>),
+    /// Nothing in it (`_None_` in the Markdown).
+    Empty,
+    /// GitHub was unavailable.
+    Unavailable,
+    /// A single line of text.
+    Text(String),
+}
+
+/// One section of a briefing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Part {
+    pub title: &'static str,
+    pub body: Body,
+}
+
+/// The sections of `b`, exactly as `briefing_markdown` writes them (a test checks it), so the
+/// screen and Copy as Markdown always agree.
+pub(crate) fn sections(b: &Briefing) -> Vec<Part> {
+    fn list(lines: Vec<String>) -> Body {
+        if lines.is_empty() {
+            Body::Empty
+        } else {
+            Body::Lines(lines)
+        }
+    }
+
+    let done = list(b.completed.iter().map(|t| t.title.clone()).collect());
+    let merged = match &b.merged {
+        None => Body::Unavailable,
+        Some(m) => list(
+            m.iter()
+                .map(|p| format!("{}#{} {}", p.repo, p.number, p.title))
+                .collect(),
+        ),
+    };
+    let carried = list(
+        b.carried_over
+            .iter()
+            .map(|t| {
+                if t.carried_over > 0 {
+                    format!("{} (×{})", t.title, t.carried_over)
+                } else {
+                    t.title.clone()
+                }
+            })
+            .collect(),
+    );
+    let today = list(b.today.iter().map(|t| t.title.clone()).collect());
+
+    // Ruling 9: "unavailable" only when neither figure is known; otherwise the known ones.
+    let mut known = Vec::new();
+    if let Some(n) = b.waiting_count {
+        known.push(format!("{n} items"));
+    }
+    if let Some(prs) = &b.failing_prs {
+        known.push(format!("{} of your PRs failing CI", prs.len()));
+    }
+    let waiting = if known.is_empty() {
+        Body::Unavailable
+    } else {
+        Body::Text(known.join(" · "))
+    };
+
+    vec![
+        Part {
+            title: "Done",
+            body: done,
+        },
+        Part {
+            title: "Merged",
+            body: merged,
+        },
+        Part {
+            title: "Carried over",
+            body: carried,
+        },
+        Part {
+            title: "Today",
+            body: today,
+        },
+        Part {
+            title: "Waiting on you",
+            body: waiting,
+        },
+    ]
+}
+
+/// Which briefing is on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BriefingKind {
+    /// A stored briefing: the new day's, or one picked from the history.
+    Saved,
+    /// Wrap up day: today so far, built on request and never stored.
+    WrapUp,
+}
+
+/// Emitted by Dismiss. The main window goes to Today.
+pub struct BriefingDismissed;
+
+/// The stored days, newest first.
+enum Days {
+    Loading,
+    Loaded(Vec<Date>),
+    Failed(SharedString),
+}
+
+/// The right-hand side.
+enum Shown {
+    /// Nothing picked yet (no briefing stored).
+    Nothing,
+    Loading,
+    Briefing {
+        briefing: Briefing,
+        kind: BriefingKind,
+    },
+    /// A briefing that could not be loaded or built, shown in its place.
+    Failed(SharedString),
+}
+
+/// The Briefings section.
+pub struct BriefingView {
+    deps: UiDeps,
+    days: Days,
+    /// Numbers history loads; only the latest is applied.
+    days_gen: u64,
+    shown: Shown,
+    /// Numbers what is shown; a slower earlier load never replaces a later choice.
+    shown_gen: u64,
+    /// The history entry picked (`None` for the wrap-up).
+    selected: Option<Date>,
+    copied: bool,
+    _copied_reset: Option<Task<()>>,
+}
+
+impl EventEmitter<BriefingDismissed> for BriefingView {}
+
+impl BriefingView {
+    /// Creates the view and starts loading the history.
+    pub fn new(deps: UiDeps, cx: &mut Context<Self>) -> BriefingView {
+        let mut view = BriefingView {
+            deps,
+            days: Days::Loading,
+            days_gen: 0,
+            shown: Shown::Nothing,
+            shown_gen: 0,
+            selected: None,
+            copied: false,
+            _copied_reset: None,
+        };
+        view.reload_days(cx);
+        view
+    }
+
+    /// Re-reads the list of stored days. With nothing shown yet, the newest one opens.
+    pub fn reload_days(&mut self, cx: &mut Context<Self>) {
+        self.days_gen += 1;
+        let generation = self.days_gen;
+        let engine = self.deps.engine.clone();
+        let load = self.deps.rt.run(async move { engine.briefing_days() });
+        cx.spawn(async move |this, cx| {
+            let days = match load.await {
+                Ok(Ok(days)) => Days::Loaded(days),
+                Ok(Err(e)) => {
+                    tracing::warn!("could not list the stored briefings: {e}");
+                    Days::Failed(format!("Could not list past briefings: {e}").into())
+                }
+                Err(e) => {
+                    tracing::error!("briefing history: {e}");
+                    Days::Failed(format!("Could not list past briefings: {e}").into())
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.days_gen != generation {
+                    return;
+                }
+                let newest = match &days {
+                    Days::Loaded(days) => days.first().copied(),
+                    _ => None,
+                };
+                this.days = days;
+                if let (Shown::Nothing, Some(day)) = (&this.shown, newest) {
+                    this.select_day(day, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Shows `briefing` as it is (a new day's briefing, already in hand).
+    pub fn show(&mut self, briefing: Briefing, kind: BriefingKind, cx: &mut Context<Self>) {
+        self.begin(cx);
+        self.selected = (kind == BriefingKind::Saved).then_some(briefing.day);
+        self.shown = Shown::Briefing { briefing, kind };
+        cx.notify();
+    }
+
+    /// Loads and shows the briefing stored for `day`. One that cannot be read shows its error
+    /// in its place; the list stays.
+    pub fn select_day(&mut self, day: Date, cx: &mut Context<Self>) {
+        let generation = self.begin(cx);
+        self.selected = Some(day);
+        self.shown = Shown::Loading;
+        let engine = self.deps.engine.clone();
+        let load = self.deps.rt.run(async move { engine.briefing(day) });
+        cx.spawn(async move |this, cx| {
+            let shown = match load.await {
+                Ok(Ok(Some(briefing))) => Shown::Briefing {
+                    briefing,
+                    kind: BriefingKind::Saved,
+                },
+                Ok(Ok(None)) => Shown::Failed(format!("No briefing is stored for {day}.").into()),
+                Ok(Err(e)) => {
+                    tracing::warn!("could not load the briefing for {day}: {e}");
+                    Shown::Failed(format!("Could not load the briefing for {day}: {e}").into())
+                }
+                Err(e) => {
+                    tracing::error!("briefing for {day}: {e}");
+                    Shown::Failed(format!("Could not load the briefing for {day}: {e}").into())
+                }
+            };
+            let _ = this.update(cx, |this, cx| this.apply(generation, shown, cx));
+        })
+        .detach();
+    }
+
+    /// Wrap up day: builds today so far and shows it. Nothing is stored.
+    pub fn wrap_up(&mut self, cx: &mut Context<Self>) {
+        let generation = self.begin(cx);
+        self.selected = None;
+        self.shown = Shown::Loading;
+        let engine = self.deps.engine.clone();
+        let build = self.deps.rt.run(async move { engine.wrap_up().await });
+        cx.spawn(async move |this, cx| {
+            let shown = match build.await {
+                Ok(Ok(briefing)) => Shown::Briefing {
+                    briefing,
+                    kind: BriefingKind::WrapUp,
+                },
+                Ok(Err(e)) => {
+                    tracing::warn!("wrap-up failed: {e}");
+                    Shown::Failed(format!("Could not build the wrap-up: {e}").into())
+                }
+                Err(e) => {
+                    tracing::error!("wrap-up: {e}");
+                    Shown::Failed(format!("Could not build the wrap-up: {e}").into())
+                }
+            };
+            let _ = this.update(cx, |this, cx| this.apply(generation, shown, cx));
+        })
+        .detach();
+    }
+
+    /// Starts showing something new: later results win, and "Copied" goes.
+    fn begin(&mut self, cx: &mut Context<Self>) -> u64 {
+        self.shown_gen += 1;
+        self.copied = false;
+        self._copied_reset = None;
+        cx.notify();
+        self.shown_gen
+    }
+
+    fn apply(&mut self, generation: u64, shown: Shown, cx: &mut Context<Self>) {
+        if generation == self.shown_gen {
+            self.shown = shown;
+            cx.notify();
+        }
+    }
+
+    /// Writes exactly `briefing_markdown` of the briefing on screen to the clipboard.
+    pub fn copy_markdown(&mut self, cx: &mut Context<Self>) {
+        let Shown::Briefing { briefing, .. } = &self.shown else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(briefing_markdown(briefing)));
+        self.copied = true;
+        self._copied_reset = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_FOR).await;
+            let _ = this.update(cx, |this, cx| {
+                this.copied = false;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn dismiss(&mut self, cx: &mut Context<Self>) {
+        cx.emit(BriefingDismissed);
+    }
+
+    fn render_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, danger, active, hover) = (
+            theme.muted_foreground,
+            theme.danger,
+            theme.list_active,
+            theme.list_hover,
+        );
+        let list = match &self.days {
+            Days::Loading => div()
+                .text_sm()
+                .text_color(muted)
+                .child("Loading…")
+                .into_any_element(),
+            Days::Failed(e) => div()
+                .debug_selector(|| "history-error".into())
+                .text_sm()
+                .text_color(danger)
+                .child(e.clone())
+                .into_any_element(),
+            Days::Loaded(days) if days.is_empty() => div()
+                .text_sm()
+                .text_color(muted)
+                .child("None yet. The first one is built when the next day starts.")
+                .into_any_element(),
+            Days::Loaded(days) => v_flex()
+                .gap_0p5()
+                .children(days.iter().map(|&day| {
+                    let selected = self.selected == Some(day);
+                    div()
+                        .debug_selector(move || format!("history-{day}"))
+                        .id(SharedString::from(format!("history-{day}")))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .text_sm()
+                        .cursor_pointer()
+                        .when(selected, |d| d.bg(active))
+                        .hover(move |s| s.bg(hover))
+                        .child(day.strftime("%a %-d %b %Y").to_string())
+                        .on_click(cx.listener(move |this, _, _, cx| this.select_day(day, cx)))
+                }))
+                .into_any_element(),
+        };
+        v_flex()
+            .w(px(200.))
+            .h_full()
+            .flex_none()
+            .p_4()
+            .gap_2()
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Past briefings"),
+            )
+            .child(list)
+    }
+
+    fn render_briefing(
+        &self,
+        briefing: &Briefing,
+        kind: BriefingKind,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let title = briefing_title(briefing, kind);
+        let subtitle = briefing.day.strftime("%A %-d %B").to_string();
+        v_flex()
+            .gap_4()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        div()
+                            .debug_selector(|| "briefing-title".into())
+                            .text_xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(div().text_sm().text_color(muted).child(subtitle))
+                    .child(div().flex_1())
+                    .when(self.copied, |row| {
+                        row.child(
+                            div()
+                                .debug_selector(|| "briefing-copied".into())
+                                .text_sm()
+                                .text_color(muted)
+                                .child("Copied"),
+                        )
+                    })
+                    .child(
+                        div().debug_selector(|| "briefing-copy".into()).child(
+                            Button::new("briefing-copy")
+                                .label("Copy as Markdown")
+                                .on_click(cx.listener(|this, _, _, cx| this.copy_markdown(cx))),
+                        ),
+                    )
+                    .child(
+                        div().debug_selector(|| "briefing-dismiss".into()).child(
+                            Button::new("briefing-dismiss")
+                                .primary()
+                                .label("Dismiss")
+                                .on_click(cx.listener(|this, _, _, cx| this.dismiss(cx))),
+                        ),
+                    ),
+            )
+            .children(sections(briefing).into_iter().map(|part| {
+                let title = part.title;
+                let body = match part.body {
+                    Body::Lines(lines) => v_flex()
+                        .children(lines.into_iter().map(move |line| {
+                            let selector = format!("{title}: {line}");
+                            div()
+                                .debug_selector(move || selector)
+                                .child(format!("• {line}"))
+                        }))
+                        .into_any_element(),
+                    Body::Empty => div().text_color(muted).child("None").into_any_element(),
+                    Body::Unavailable => div()
+                        .debug_selector(move || format!("unavailable-{title}"))
+                        .italic()
+                        .text_color(muted)
+                        .child(UNAVAILABLE)
+                        .into_any_element(),
+                    Body::Text(text) => {
+                        let selector = format!("{title}: {text}");
+                        div()
+                            .debug_selector(move || selector)
+                            .child(text)
+                            .into_any_element()
+                    }
+                };
+                v_flex()
+                    .gap_1()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(body)
+            }))
+    }
+}
+
+impl Render for BriefingView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let danger = cx.theme().danger;
+        let content = match &self.shown {
+            Shown::Nothing => div()
+                .text_color(muted)
+                .child(NOTHING_YET)
+                .into_any_element(),
+            Shown::Loading => div().text_color(muted).child("Loading…").into_any_element(),
+            Shown::Failed(e) => div()
+                .debug_selector(|| "briefing-error".into())
+                .text_color(danger)
+                .child(e.clone())
+                .into_any_element(),
+            Shown::Briefing { briefing, kind } => {
+                self.render_briefing(briefing, *kind, cx).into_any_element()
+            }
+        };
+        h_flex()
+            .size_full()
+            .items_start()
+            .child(self.render_history(cx))
+            .child(
+                div()
+                    .id("briefing-scroll")
+                    .flex_1()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .child(v_flex().max_w(px(760.)).p_6().child(content)),
+            )
+    }
+}
+
+// Test-only views of what is on screen.
+#[cfg(test)]
+impl BriefingView {
+    pub fn history(&self) -> Result<Vec<Date>, String> {
+        match &self.days {
+            Days::Loaded(days) => Ok(days.clone()),
+            Days::Failed(e) => Err(e.to_string()),
+            Days::Loading => Err("loading".into()),
+        }
+    }
+
+    fn shown_briefing(&self) -> Option<(&Briefing, BriefingKind)> {
+        match &self.shown {
+            Shown::Briefing { briefing, kind } => Some((briefing, *kind)),
+            _ => None,
+        }
+    }
+
+    pub fn shown_day(&self) -> Option<Date> {
+        self.shown_briefing().map(|(b, _)| b.day)
+    }
+
+    pub fn shown_kind(&self) -> Option<BriefingKind> {
+        self.shown_briefing().map(|(_, k)| k)
+    }
+
+    pub fn shown_title(&self) -> Option<String> {
+        self.shown_briefing()
+            .map(|(b, kind)| briefing_title(b, kind))
+    }
+
+    pub fn error_text(&self) -> Option<String> {
+        match &self.shown {
+            Shown::Failed(e) => Some(e.to_string()),
+            _ => None,
+        }
+    }
+
+    pub fn selected_day(&self) -> Option<Date> {
+        self.selected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use daymark_core::github::{CiState, MergedPr, PullRequest, RepoRef, ReviewState};
+    use daymark_core::{briefing_markdown, TaskLine};
+    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
+    use jiff::civil::date;
+    use jiff::{Timestamp, ToSpan};
+
+    use super::*;
+    use crate::engine::testutil::{harness_no_github_in, DAY1, DB_FILE};
+    use crate::ui::main_window::{MainWindow, Section};
+    use crate::ui::test_support::{center, draw, open, setup, setup_from, Setup};
+    use crate::window::show_window;
+
+    /// `debug_bounds` takes `&'static str`.
+    fn sel(s: String) -> &'static str {
+        Box::leak(s.into_boxed_str())
+    }
+
+    fn ts(s: i64) -> Timestamp {
+        Timestamp::from_second(s).unwrap()
+    }
+
+    fn line(title: &str, carried_over: u32) -> TaskLine {
+        TaskLine {
+            title: title.into(),
+            carried_over,
+        }
+    }
+
+    /// A briefing with every section filled, GitHub included.
+    fn full_briefing() -> Briefing {
+        Briefing {
+            day: date(2026, 3, 3),
+            since: ts(0),
+            until: ts(1),
+            completed: vec![line("Write ADRs", 0)],
+            merged: Some(vec![MergedPr {
+                repo: RepoRef::parse("acme/api").unwrap(),
+                number: 12,
+                title: "Add health check".into(),
+                url: String::new(),
+                merged_at: ts(0),
+            }]),
+            carried_over: vec![line("Fix flaky test", 2)],
+            today: vec![line("Fix flaky test", 2), line("Review PR", 0)],
+            waiting_count: Some(3),
+            failing_prs: Some(vec![PullRequest {
+                repo: RepoRef::parse("acme/api").unwrap(),
+                number: 1,
+                title: "PR 1".into(),
+                url: String::new(),
+                draft: false,
+                ci: CiState::Failing,
+                review: ReviewState::None,
+                mergeable: None,
+                updated_at: ts(0),
+            }]),
+        }
+    }
+
+    /// Day 1: the first tick sets the marker, "Write ADRs" is done and "Fix flaky test" open.
+    async fn day_one(s: &Setup) {
+        let e = &s.deps.engine;
+        assert!(e.tick().await.unwrap().is_none());
+        let done = e.add_task("Write ADRs", e.today()).unwrap();
+        e.add_task("Fix flaky test", e.today()).unwrap();
+        e.complete_task(done.id).unwrap();
+    }
+
+    /// The next day's tick, as the app's tick loop runs it.
+    async fn next_day(s: &Setup) -> Briefing {
+        s.clock.advance(1.day());
+        s.deps
+            .engine
+            .tick()
+            .await
+            .unwrap()
+            .expect("a new day's briefing")
+    }
+
+    fn open_main<'a>(
+        cx: &'a mut TestAppContext,
+        s: &Setup,
+    ) -> (Entity<MainWindow>, &'a mut VisualTestContext) {
+        let deps = s.deps.clone();
+        let (main, vcx) = open(cx, move |window, cx| MainWindow::new(deps, window, cx));
+        vcx.run_until_parked();
+        (main, vcx)
+    }
+
+    fn open_view<'a>(
+        cx: &'a mut TestAppContext,
+        s: &Setup,
+    ) -> (Entity<BriefingView>, &'a mut VisualTestContext) {
+        let deps = s.deps.clone();
+        let (view, vcx) = open(cx, move |_, cx| BriefingView::new(deps, cx));
+        vcx.run_until_parked();
+        (view, vcx)
+    }
+
+    /// What `show_main` in main.rs does: tray Open, a second launch, a normal startup.
+    fn show_main(s: &Setup, cx: &mut VisualTestContext) {
+        let inbox = s.deps.inbox.clone();
+        cx.update(|window, cx| {
+            show_window(window);
+            inbox.update(cx, |i, cx| i.set_main_visible(true, cx));
+        });
+        cx.run_until_parked();
+    }
+
+    /// What the tick loop in main.rs does with `Some(briefing)`.
+    fn deliver(s: &Setup, b: Briefing, cx: &mut VisualTestContext) {
+        s.deps.inbox.update(cx, |i, cx| i.new_briefing(b, cx));
+        cx.run_until_parked();
+    }
+
+    fn section(main: &Entity<MainWindow>, cx: &mut VisualTestContext) -> Section {
+        main.read_with(cx, |m, _| m.section())
+    }
+
+    fn visible(s: &Setup, cx: &mut VisualTestContext) -> bool {
+        s.deps.inbox.read_with(cx, |i, _| i.main_visible())
+    }
+
+    fn pending(s: &Setup, cx: &mut VisualTestContext) -> Option<Briefing> {
+        s.deps.inbox.read_with(cx, |i, _| i.pending().cloned())
+    }
+
+    /// Ruling 34: a briefing built while the window is in the tray does not pop it up. It waits,
+    /// and the next open starts on it.
+    #[gpui::test]
+    async fn new_day_opens_briefing(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        day_one(&s).await;
+        let (main, cx) = open_main(cx, &s);
+        show_main(&s, cx);
+        assert!(visible(&s, cx));
+        // Closed to the tray.
+        assert!(!cx.simulate_close(), "closing hides the window");
+        cx.run_until_parked();
+        assert!(!visible(&s, cx));
+
+        let b = next_day(&s).await;
+        deliver(&s, b.clone(), cx);
+        assert!(!visible(&s, cx), "the window stays in the tray");
+        assert_eq!(pending(&s, cx), Some(b.clone()));
+        assert_eq!(section(&main, cx), Section::Today);
+
+        // Tray, Open.
+        show_main(&s, cx);
+        assert_eq!(section(&main, cx), Section::Briefings);
+        assert_eq!(pending(&s, cx), None);
+        let view = main.read_with(cx, |m, _| m.briefing_view());
+        assert_eq!(view.read_with(cx, |v, _| v.shown_day()), Some(b.day));
+        draw(cx);
+        assert!(cx.debug_bounds("Done: Write ADRs").is_some());
+        assert!(cx
+            .debug_bounds("Carried over: Fix flaky test (×1)")
+            .is_some());
+    }
+
+    /// After a login start the window does not exist yet; its first open starts on the briefing.
+    #[gpui::test]
+    async fn briefing_waits_for_the_first_open_after_a_login_start(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        day_one(&s).await;
+        let b = next_day(&s).await;
+        s.deps
+            .inbox
+            .update(cx, |i, cx| i.new_briefing(b.clone(), cx));
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty(), "no window was opened");
+
+        let (main, cx) = open_main(cx, &s);
+        assert_eq!(pending(&s, cx), Some(b.clone()));
+        show_main(&s, cx);
+        assert_eq!(section(&main, cx), Section::Briefings);
+        assert_eq!(pending(&s, cx), None);
+        draw(cx);
+        assert!(cx.debug_bounds("Done: Write ADRs").is_some());
+    }
+
+    /// While the window is on screen, a new day's briefing replaces the section shown.
+    #[gpui::test]
+    async fn new_day_while_open_switches_to_briefing(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        day_one(&s).await;
+        let (main, cx) = open_main(cx, &s);
+        show_main(&s, cx);
+        main.update(cx, |m, cx| m.show_section(Section::Board, cx));
+        cx.run_until_parked();
+
+        let b = next_day(&s).await;
+        deliver(&s, b.clone(), cx);
+        assert!(visible(&s, cx));
+        assert_eq!(section(&main, cx), Section::Briefings);
+        assert_eq!(pending(&s, cx), None);
+        draw(cx);
+        assert!(cx.debug_bounds("Done: Write ADRs").is_some());
+    }
+
+    #[gpui::test]
+    async fn dismiss_goes_to_today(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        day_one(&s).await;
+        let (main, cx) = open_main(cx, &s);
+        show_main(&s, cx);
+        let b = next_day(&s).await;
+        deliver(&s, b, cx);
+        assert_eq!(section(&main, cx), Section::Briefings);
+
+        draw(cx);
+        let at = center(cx, "briefing-dismiss");
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(section(&main, cx), Section::Today);
+        assert_eq!(pending(&s, cx), None);
+    }
+
+    #[gpui::test]
+    async fn copy_writes_exact_markdown(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let (view, cx) = open_view(cx, &s);
+        let b = full_briefing();
+        view.update(cx, |v, cx| v.show(b.clone(), BriefingKind::Saved, cx));
+        draw(cx);
+        assert!(cx.debug_bounds("briefing-copied").is_none());
+
+        let at = center(cx, "briefing-copy");
+        cx.simulate_click(at, Modifiers::none());
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()),
+            Some(briefing_markdown(&b))
+        );
+        draw(cx);
+        assert!(cx.debug_bounds("briefing-copied").is_some());
+    }
+
+    #[gpui::test]
+    async fn history_lists_days_newest_first(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let e = s.deps.engine.clone();
+        assert!(e.tick().await.unwrap().is_none());
+        let mut days = Vec::new();
+        for _ in 0..3 {
+            s.clock.advance(1.day());
+            days.push(e.tick().await.unwrap().expect("briefing").day);
+        }
+        days.reverse();
+
+        let (main, cx) = open_main(cx, &s);
+        main.update(cx, |m, cx| m.show_section(Section::Briefings, cx));
+        cx.run_until_parked();
+        let view = main.read_with(cx, |m, _| m.briefing_view());
+        assert_eq!(view.read_with(cx, |v, _| v.history()), Ok(days.clone()));
+        // The newest is shown first.
+        assert_eq!(view.read_with(cx, |v, _| v.shown_day()), Some(days[0]));
+
+        draw(cx);
+        let ys: Vec<_> = days
+            .iter()
+            .map(|d| {
+                cx.debug_bounds(sel(format!("history-{d}")))
+                    .unwrap_or_else(|| panic!("history-{d} drawn"))
+                    .origin
+                    .y
+            })
+            .collect();
+        assert!(ys.windows(2).all(|w| w[0] < w[1]), "newest on top: {ys:?}");
+
+        // Selecting one renders it.
+        let at = center(cx, sel(format!("history-{}", days[1])));
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.shown_day()), Some(days[1]));
+        assert_eq!(
+            view.read_with(cx, |v, _| v.shown_title()),
+            Some(format!("Briefing — {}", days[1]))
+        );
+        assert_eq!(
+            view.read_with(cx, |v, _| v.shown_kind()),
+            Some(BriefingKind::Saved)
+        );
+    }
+
+    #[gpui::test]
+    async fn wrap_up_not_stored(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        day_one(&s).await;
+        let morning = next_day(&s).await;
+        let e = s.deps.engine.clone();
+        let t = e.add_task("Ship it", e.today()).unwrap();
+        s.clock.advance(1.hour());
+        e.complete_task(t.id).unwrap();
+        // The wrap-up's window ends at "now", exclusive.
+        s.clock.advance(1.minute());
+        let days_before = e.briefing_days().unwrap();
+
+        let (main, cx) = open_main(cx, &s);
+        draw(cx);
+        let at = center(cx, "wrap-up");
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+
+        assert_eq!(section(&main, cx), Section::Briefings);
+        let view = main.read_with(cx, |m, _| m.briefing_view());
+        assert_eq!(
+            view.read_with(cx, |v, _| v.shown_kind()),
+            Some(BriefingKind::WrapUp)
+        );
+        assert_eq!(view.read_with(cx, |v, _| v.shown_day()), Some(e.today()));
+        assert_eq!(
+            view.read_with(cx, |v, _| v.shown_title()).as_deref(),
+            Some("Wrap-up so far (not saved)")
+        );
+        draw(cx);
+        assert!(cx.debug_bounds("Done: Ship it").is_some());
+        assert!(cx.debug_bounds("Done: Write ADRs").is_none(), "yesterday's");
+
+        // Nothing was stored: no new day, and today's morning briefing is untouched.
+        assert_eq!(e.briefing_days().unwrap(), days_before);
+        assert_eq!(e.briefing(e.today()).unwrap(), Some(morning));
+    }
+
+    #[gpui::test]
+    async fn github_unavailable_label(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let (view, cx) = open_view(cx, &s);
+        let mut b = full_briefing();
+        b.merged = None;
+        b.waiting_count = None;
+        b.failing_prs = None;
+        view.update(cx, |v, cx| v.show(b.clone(), BriefingKind::Saved, cx));
+        draw(cx);
+        assert!(cx.debug_bounds("unavailable-Merged").is_some());
+        assert!(cx.debug_bounds("unavailable-Waiting on you").is_some());
+
+        // Ruling 9: a known figure shows; the label is only for when neither is known.
+        b.merged = Some(vec![]);
+        b.waiting_count = Some(3);
+        view.update(cx, |v, cx| v.show(b.clone(), BriefingKind::Saved, cx));
+        draw(cx);
+        assert!(cx.debug_bounds("unavailable-Merged").is_none());
+        assert!(cx.debug_bounds("unavailable-Waiting on you").is_none());
+        assert!(cx.debug_bounds("Waiting on you: 3 items").is_some());
+    }
+
+    /// A store file with `good` briefings stored and raw `rows` written into its briefings table.
+    fn store_with(good: &[Briefing], rows: &[(&str, &[u8])]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_FILE);
+        {
+            let store = daymark_store::Store::open(&path).unwrap();
+            for b in good {
+                store.put_briefing(b).unwrap();
+            }
+        }
+        let db = redb::Database::open(&path).unwrap();
+        let table: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("briefings");
+        let tx = db.begin_write().unwrap();
+        {
+            let mut t = tx.open_table(table).unwrap();
+            for (k, v) in rows {
+                t.insert(*k, *v).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        dir
+    }
+
+    #[gpui::test]
+    async fn undecodable_briefing_shows_inline_error(cx: &mut TestAppContext) {
+        let mut good = full_briefing();
+        good.day = date(2026, 3, 1);
+        let dir = store_with(&[good.clone()], &[("2026-03-02", &[0xff, 0xff, 0xff])]);
+        let s = setup_from(cx, harness_no_github_in(dir, DAY1));
+        let (main, cx) = open_main(cx, &s);
+        main.update(cx, |m, cx| m.show_section(Section::Briefings, cx));
+        cx.run_until_parked();
+
+        let view = main.read_with(cx, |m, _| m.briefing_view());
+        let bad = date(2026, 3, 2);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.history()),
+            Ok(vec![bad, good.day])
+        );
+        // The newest is opened first and does not decode: its error shows, the list stays.
+        assert_eq!(view.read_with(cx, |v, _| v.selected_day()), Some(bad));
+        assert_eq!(view.read_with(cx, |v, _| v.shown_day()), None);
+        let error = view.read_with(cx, |v, _| v.error_text()).expect("an error");
+        assert!(error.contains("2026-03-02"), "{error}");
+        draw(cx);
+        assert!(cx.debug_bounds("briefing-error").is_some());
+        assert!(cx.debug_bounds("history-2026-03-02").is_some());
+
+        let at = center(cx, "history-2026-03-01");
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.shown_day()), Some(good.day));
+        assert_eq!(view.read_with(cx, |v, _| v.error_text()), None);
+    }
+
+    /// The store's `briefing_days` fails on a key that is not a date (a known gap). The list's
+    /// error shows in its place, and a new day's briefing still shows.
+    #[gpui::test]
+    async fn bad_briefing_key_shows_the_list_error(cx: &mut TestAppContext) {
+        let dir = store_with(&[], &[("not-a-date", b"x")]);
+        let s = setup_from(cx, harness_no_github_in(dir, DAY1));
+        let (main, cx) = open_main(cx, &s);
+        show_main(&s, cx);
+        main.update(cx, |m, cx| m.show_section(Section::Briefings, cx));
+        cx.run_until_parked();
+        let view = main.read_with(cx, |m, _| m.briefing_view());
+        assert!(view.read_with(cx, |v, _| v.history()).is_err());
+        draw(cx);
+        assert!(cx.debug_bounds("history-error").is_some());
+
+        let b = full_briefing();
+        deliver(&s, b.clone(), cx);
+        assert_eq!(section(&main, cx), Section::Briefings);
+        assert_eq!(view.read_with(cx, |v, _| v.shown_day()), Some(b.day));
+        draw(cx);
+        assert!(cx.debug_bounds("history-error").is_some());
+        assert!(cx.debug_bounds("Done: Write ADRs").is_some());
+    }
+
+    /// The sections as Markdown, built only from what the view shows.
+    fn as_markdown(b: &Briefing) -> String {
+        let body = |part: &Part| match &part.body {
+            Body::Lines(lines) => lines
+                .iter()
+                .map(|l| format!("- {l}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Body::Empty => "_None_".to_string(),
+            Body::Unavailable => "_GitHub unavailable_".to_string(),
+            Body::Text(t) => t.clone(),
+        };
+        let parts: Vec<String> = sections(b)
+            .iter()
+            .map(|p| format!("## {}\n{}", p.title, body(p)))
+            .collect();
+        format!("# Briefing — {}\n\n{}\n", b.day, parts.join("\n\n"))
+    }
+
+    /// The view and Copy as Markdown always say the same thing.
+    #[test]
+    fn view_sections_match_the_markdown() {
+        let full = full_briefing();
+        let mut no_github = full.clone();
+        no_github.merged = None;
+        no_github.waiting_count = None;
+        no_github.failing_prs = None;
+        let mut no_waiting = full.clone();
+        no_waiting.waiting_count = None;
+        let mut no_failing = full.clone();
+        no_failing.failing_prs = None;
+        let mut empty = full.clone();
+        empty.completed = vec![];
+        empty.merged = Some(vec![]);
+        empty.carried_over = vec![];
+        empty.today = vec![];
+        empty.waiting_count = Some(0);
+        empty.failing_prs = Some(vec![]);
+        for b in [full, no_github, no_waiting, no_failing, empty] {
+            assert_eq!(as_markdown(&b), briefing_markdown(&b));
+        }
+    }
+}

@@ -1,14 +1,18 @@
 //! The main window: a sidebar (Today, Upcoming, Board, Briefings, Settings) and the section on
-//! the right. Briefings is a placeholder until its view exists.
+//! the right. A new day's briefing from the [`BriefingInbox`](super::BriefingInbox) opens on
+//! Briefings once the window is on screen (Ruling 34).
 
+use daymark_core::Briefing;
 use gpui::{div, prelude::*, px, Context, Entity, SharedString, Subscription, Window};
 use gpui_component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
-use gpui_component::{h_flex, v_flex, ActiveTheme as _};
+use gpui_component::{h_flex, ActiveTheme as _};
 
 use super::board::{board_badge, BoardView};
+use super::briefing::{BriefingDismissed, BriefingKind, BriefingView};
 use super::settings_view::{SettingsSaved, SettingsView};
-use super::tasks_view::{TasksMode, TasksView};
+use super::tasks_view::{TasksMode, TasksView, WrapUpRequested};
 use super::{apply_theme, UiDeps};
+use crate::window::hide_window;
 
 /// A sidebar entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,7 +23,7 @@ pub enum Section {
     Upcoming,
     /// The GitHub board, or the GitHub setup screen while not connected.
     Board,
-    /// Past morning briefings (placeholder).
+    /// The morning briefing, the wrap-up and past briefings.
     Briefings,
     /// Settings.
     Settings,
@@ -52,6 +56,7 @@ pub struct MainWindow {
     tasks: Entity<TasksView>,
     board: Entity<BoardView>,
     settings: Entity<SettingsView>,
+    briefing: Entity<BriefingView>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -59,6 +64,13 @@ impl MainWindow {
     /// Builds the window's views and follows the system light/dark setting.
     pub fn new(deps: UiDeps, window: &mut Window, cx: &mut Context<Self>) -> MainWindow {
         apply_theme(window, cx);
+        // Closing hides to the tray, and the inbox learns the window is off screen.
+        let inbox = deps.inbox.clone();
+        window.on_window_should_close(cx, move |window, cx| {
+            hide_window(window);
+            inbox.update(cx, |i, cx| i.set_main_visible(false, cx));
+            false
+        });
         let appearance = window.observe_window_appearance(apply_theme);
         let problems = cx.observe(&deps.problems, |_, _, cx| cx.notify());
         // The Board entry's badge follows the board on screen.
@@ -75,10 +87,20 @@ impl MainWindow {
             let deps = deps.clone();
             cx.new(|cx| SettingsView::new(deps, window, cx))
         };
+        let briefing = {
+            let deps = deps.clone();
+            cx.new(|cx| BriefingView::new(deps, cx))
+        };
         // A new day start can move today: re-read the lists after a save.
         let saved = cx.subscribe(&settings, |this, _, _: &SettingsSaved, cx| {
             this.reload_tasks(cx)
         });
+        let wrap_up = cx.subscribe(&tasks, |this, _, _: &WrapUpRequested, cx| this.wrap_up(cx));
+        let dismissed = cx.subscribe(&briefing, |this, _, _: &BriefingDismissed, cx| {
+            this.dismiss_briefing(cx)
+        });
+        // A new day's briefing, or the window coming on screen with one waiting.
+        let inbox = cx.observe(&deps.inbox, |this, _, cx| this.take_briefing(cx));
         tracing::info!("main window views ready");
         MainWindow {
             deps,
@@ -86,7 +108,16 @@ impl MainWindow {
             tasks,
             board,
             settings,
-            _subscriptions: vec![appearance, problems, board_changed, saved],
+            briefing,
+            _subscriptions: vec![
+                appearance,
+                problems,
+                board_changed,
+                saved,
+                wrap_up,
+                dismissed,
+                inbox,
+            ],
         }
     }
 
@@ -104,6 +135,9 @@ impl MainWindow {
                 v.reload(cx);
             });
         }
+        if section == Section::Briefings {
+            self.briefing.update(cx, |v, cx| v.reload_days(cx));
+        }
         tracing::info!("showing {}", section.label());
         cx.notify();
     }
@@ -119,23 +153,32 @@ impl MainWindow {
         board_badge(connected, self.deps.board.read(cx).snapshot())
     }
 
-    fn placeholder(
-        &self,
-        title: &'static str,
-        body: &'static str,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        v_flex()
-            .p_6()
-            .gap_3()
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(title),
-            )
-            .child(div().text_color(muted).child(body))
+    /// Takes the inbox's briefing once the window is on screen, and opens it.
+    fn take_briefing(&mut self, cx: &mut Context<Self>) {
+        let inbox = self.deps.inbox.clone();
+        if let Some(briefing) = inbox.update(cx, |i, _| i.take_if_visible()) {
+            self.open_briefing(briefing, cx);
+        }
+    }
+
+    /// Shows a new day's briefing on Briefings.
+    fn open_briefing(&mut self, briefing: Briefing, cx: &mut Context<Self>) {
+        tracing::info!("opening the briefing for {}", briefing.day);
+        self.briefing
+            .update(cx, |v, cx| v.show(briefing, BriefingKind::Saved, cx));
+        self.show_section(Section::Briefings, cx);
+    }
+
+    /// Wrap up day: today so far on Briefings, not stored.
+    fn wrap_up(&mut self, cx: &mut Context<Self>) {
+        self.briefing.update(cx, |v, cx| v.wrap_up(cx));
+        self.show_section(Section::Briefings, cx);
+    }
+
+    /// Dismiss: nothing stays waiting, and Today shows.
+    fn dismiss_briefing(&mut self, cx: &mut Context<Self>) {
+        self.deps.inbox.update(cx, |i, _| i.clear());
+        self.show_section(Section::Today, cx);
     }
 }
 
@@ -172,13 +215,7 @@ impl Render for MainWindow {
             Section::Today | Section::Upcoming => self.tasks.clone().into_any_element(),
             Section::Settings => self.settings.clone().into_any_element(),
             Section::Board => self.board.clone().into_any_element(),
-            Section::Briefings => self
-                .placeholder(
-                    "Briefings",
-                    "Past morning briefings arrive in a later version.",
-                    cx,
-                )
-                .into_any_element(),
+            Section::Briefings => self.briefing.clone().into_any_element(),
         };
         h_flex()
             .size_full()
@@ -214,6 +251,14 @@ impl MainWindow {
 
     pub fn shown_board_badge(&self, cx: &gpui::App) -> Option<usize> {
         self.board_badge(cx)
+    }
+
+    pub fn section(&self) -> Section {
+        self.section
+    }
+
+    pub fn briefing_view(&self) -> Entity<BriefingView> {
+        self.briefing.clone()
     }
 }
 

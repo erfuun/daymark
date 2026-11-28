@@ -15,7 +15,7 @@ use daymark_github::{CommandRunner, FakeGitHub, GitHubSource};
 use gpui::{prelude::*, Entity, Pixels, Point, TestAppContext, VisualTestContext, Window};
 use gpui_component::Root;
 
-use super::{BoardModel, GhConnector, Problems, SystemHooks, UiDeps, UiFuture};
+use super::{BoardModel, BriefingInbox, GhConnector, Problems, SystemHooks, UiDeps, UiFuture};
 use crate::engine::testutil::{harness, harness_no_github, Harness, DAY1};
 use crate::runtime::Rt;
 
@@ -69,6 +69,12 @@ pub fn setup_with_github(cx: &mut TestAppContext) -> Setup {
     build(cx, harness(DAY1), None)
 }
 
+/// Builds the views' deps over an engine harness the test made itself (for example over a
+/// store file it filled first).
+pub fn setup_from(cx: &mut TestAppContext, h: Harness) -> Setup {
+    build(cx, h, None)
+}
+
 fn build(cx: &mut TestAppContext, h: Harness, settings_path: Option<PathBuf>) -> Setup {
     cx.update(gpui_component::init);
     let Harness {
@@ -86,6 +92,7 @@ fn build(cx: &mut TestAppContext, h: Harness, settings_path: Option<PathBuf>) ->
         let (engine, rt) = (engine.clone(), rt.clone());
         cx.update(|cx| cx.new(|cx| BoardModel::new(engine, rt, cx)))
     };
+    let inbox = cx.update(|cx| cx.new(|_| BriefingInbox::default()));
     let fake = gh.clone();
     let connect_gh: GhConnector = Arc::new(move || Ok(fake.clone() as Arc<dyn GitHubSource>));
     let deps = UiDeps {
@@ -99,6 +106,7 @@ fn build(cx: &mut TestAppContext, h: Harness, settings_path: Option<PathBuf>) ->
         clock: clock.clone(),
         board,
         connect_gh,
+        inbox,
     };
     Setup {
         deps,

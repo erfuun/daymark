@@ -263,8 +263,8 @@ up to 24 px and `tray-32.png` above.
 `crates/app/src/ui/` holds the views. `MainWindow` is the window's root view
 (inside gpui-component's `Root`): a sidebar with Today, Upcoming, Board,
 Briefings and Settings, and the chosen section beside it
-(`MainWindow::show_section(Section)`). Briefings is a placeholder until its
-view exists.
+(`MainWindow::show_section(Section)`). Closing the window hides it to the
+tray; `MainWindow::new` installs that close handler.
 
 - **No engine calls on the UI thread.** Every read and write goes through
   `Rt::run`. `TasksView` runs each change as "mutate, then read a fresh
@@ -379,6 +379,39 @@ view exists.
   - **On success.** `Engine::set_github` runs on the runtime, the problem
     clears, the board refreshes, and `wake_board` resumes the poll loop.
   - **On failure.** The new error replaces the old one.
+- **Briefings** (`briefing.rs`). `BriefingView` shows one briefing beside
+  the stored days (`Engine::briefing_days`, newest first). Picking a day
+  loads it with `Engine::briefing`. Loads and the wrap-up are numbered, so a
+  slow earlier load never replaces a later choice.
+  - **Sections.** `sections(&Briefing)` mirrors `briefing_markdown` section
+    by section: Done, Merged, Carried over (`title (×N)`), Today, and Waiting
+    on you. "GitHub unavailable" shows for Merged when `merged` is `None`. It
+    shows for Waiting on you only when both `waiting_count` and `failing_prs`
+    are `None` (Ruling 9); otherwise the known figures show. A unit test turns
+    the sections back into Markdown and compares that with
+    `briefing_markdown` for full, no-GitHub, half-known and empty briefings.
+  - **Copy as Markdown.** It writes exactly `briefing_markdown(&b)` with
+    `cx.write_to_clipboard`, then shows "Copied" for 2 s. There is no
+    notification. **Dismiss** emits `BriefingDismissed`, and the main window
+    clears the inbox and goes to Today.
+  - **Wrap up day.** The button in Today's header emits `WrapUpRequested`.
+    The main window runs `Engine::wrap_up` through `Rt::run` and shows the
+    result as "Wrap-up so far (not saved)". The wrap-up is never stored.
+  - **Errors.** A stored briefing that does not decode (`StoreError::Codec`)
+    shows its error in place of the briefing, and the list stays. The
+    store's `briefing_days` fails the whole list on one key that is not a
+    date. That error shows where the list would be; the store is unchanged.
+  - **A new day's briefing (Ruling 34).** The day tick never shows or raises
+    the window: no notification noise, and no synthetic Alt tap from
+    `activate_window`. `Some(briefing)` from `Engine::tick` goes into
+    `BriefingInbox`, a GPUI entity held in `AppState` and `UiDeps`. The inbox
+    also records whether the main window is on screen: `show_main` (tray
+    Open, a second launch, a normal startup) marks it visible, and the
+    close-to-tray handler marks it hidden. `MainWindow` observes the inbox.
+    Once the window is visible with a briefing waiting, it takes the briefing
+    and switches to Briefings. An open window switches at once. A hidden one
+    switches the next time it is shown. After a login start, the window is
+    created on the first open and switches then.
 - **Poll loop while disconnected.** While the engine has no GitHub source,
   the poll loop in `main.rs` does not call `refresh_board` and logs nothing.
   It waits on `wake_board`. A settings save also wakes it; it finds GitHub

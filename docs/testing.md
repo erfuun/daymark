@@ -159,6 +159,39 @@ gpui-component's `Root`, as in the app.
     connected.
 - `main_window`: the Board entry's badge shows the waiting count after a
   refresh and disappears when that section then fails.
+- `briefing`: the briefing screen, mostly inside the real `MainWindow`. The
+  tests make the same `BriefingInbox` calls as main.rs: `new_briefing` from
+  the tick loop, and `set_main_visible(true)` from `show_main`. Closing the
+  window goes through `VisualTestContext::simulate_close`, which runs the
+  close-to-tray handler. Briefings come from real ticks across `FakeClock`
+  days, on an engine without GitHub (`merged` is `None`).
+  - **Ruling 34.** A window that was closed to the tray stays hidden when the
+    next day's briefing arrives. The briefing waits in the inbox and Today
+    stays. The next show opens on Briefings with the completed task drawn.
+    With no window yet (a login start), the briefing waits until the first
+    open. An open window switches straight to Briefings.
+  - **Buttons.** Every one is a click on the drawn button. Dismiss goes to
+    Today and leaves nothing waiting. Copy as Markdown puts exactly
+    `briefing_markdown(&b)` on the clipboard and shows "Copied".
+  - **History.** Three stored days list newest first, top to bottom, and the
+    newest opens. Clicking another day shows that day.
+  - **Wrap up day.** The test clicks the button in Today's header. The
+    wrap-up shows today's completed task, not yesterday's, under "Wrap-up so
+    far (not saved)". `briefing_days` is unchanged and today's stored morning
+    briefing is still equal to the original.
+  - **GitHub unavailable.** "GitHub unavailable" shows for Merged and for
+    Waiting on you when the fields are `None`. With `waiting_count` known it
+    shows "3 items" instead (Ruling 9).
+  - **Bad store rows.** These tests write rows with `redb` into a store file
+    before the engine opens it (`store_with`, `harness_no_github_in`). A
+    briefing that does not decode shows "Could not load the briefing for
+    2026-03-02: ..." in its place; the list stays, and the good day still
+    opens. A key that is not a date fails `briefing_days`. Its error shows
+    where the list would be, and a new day's briefing still shows beside it.
+  - **Parity.** A plain unit test turns the view's sections back into
+    Markdown and checks them against `briefing_markdown` for a full briefing,
+    one with no GitHub, one with each Waiting figure missing, and one that is
+    empty.
 - `runtime`: `wait_or_wake` sleeps the full wait, or ends early (and at once
   for a notification sent before it starts). `run_blocking` returns the
   value, times out, or reports a panic.
@@ -239,6 +272,8 @@ test tasks afterwards (Drop them).
 9. Rollover: with an open task today, set Day starts at to the next hour in
    Settings and save, or leave Daymark running past the day start. Within a
    minute the task shows on the new day with a `↻1` badge, without a restart.
+   With the window open, a new day also switches it to the briefing (see the
+   Briefing checklist); Today then shows the task.
 10. Settings shows "Not active: ..." under the hotkey when it could not be
     registered, and a dot appears beside Settings in the sidebar. Enter a free
     combo (for example `Ctrl+Alt+Shift+F12`) and save: the line says "Active",
@@ -339,6 +374,51 @@ data folder, so Drop the test tasks afterwards.
     `failed_add_*` tests cover it). If one does fail, the box stays open, or
     comes back after a click elsewhere, with the text, the day and a red
     "Not added: ..." line instead of the hint, and nothing appears in Today.
+
+### Briefing checklist
+
+Run `cargo run -p daymark-app` with a copy of your data, or accept that these
+steps store a real briefing and roll today's open tasks over in the real data
+folder. Daymark has no way to delete a stored briefing. Restore the day start
+in Settings afterwards.
+
+1. Leave Daymark running for at least one day tick (startup is enough on the
+   first run: it only records the marker).
+2. Ruling 34, hidden window. A briefing is built only for a day that has
+   none stored yet. Once today's morning briefing exists, moving the day
+   start to a later hour of the same date builds nothing: the tick finds
+   today's briefing already stored. That leaves three ways to get one:
+   - do this between midnight and the day start, for example at 01:30 with
+     the default 04:00;
+   - do it on the first day Daymark is used, when no briefing is stored yet;
+   - leave Daymark running overnight.
+   1. In Settings, set Day starts at to the next hour (2) and save.
+   2. Close the main window to the tray and keep Daymark running past that
+      hour.
+   3. Check that nothing pops up and no window appears. The log has "new
+      briefing ready for ...".
+   4. Open the window from the tray. The first screen is the briefing, with
+      the previous day's completed tasks under Done.
+3. Open window. Repeat item 2 on another night, but leave the window open
+   on another section (Board, say). Past the hour, the window switches to the briefing on its own. It
+   does not take the focus from the app you are in.
+4. Dismiss goes to Today. Open the window from the tray again: it stays on
+   Today.
+5. Copy as Markdown, then paste into Notepad. The text starts with
+   `# Briefing — YYYY-MM-DD` and has the same sections as the screen.
+   "Copied" shows beside the button for about 2 s. No Windows notification
+   appears.
+6. Briefings in the sidebar lists the stored days, newest first. Click an
+   older one: it shows.
+7. Today, Wrap up day: the briefing screen shows "Wrap-up so far (not
+   saved)" with what you finished today. Briefings still lists the same days
+   as before.
+8. `gh auth logout`, then restart Daymark and get a new briefing as in item
+   2. Merged and Waiting on you say "GitHub unavailable". Log back in
+   afterwards.
+9. (release build, autostart) Sign out and back in to Windows after the day
+   start. Daymark starts in the tray with no window. Open it from the tray:
+   the briefing is the first screen.
 
 ### Icons
 

@@ -5,8 +5,6 @@
 // Autostart is registered only in release builds.
 #[cfg_attr(debug_assertions, allow(dead_code))]
 mod autostart;
-// Wrap-up and briefing history are consumed by the briefing views that follow.
-#[allow(dead_code)]
 mod engine;
 mod logging;
 mod paths;
@@ -37,10 +35,10 @@ use crate::runtime::{wait_or_wake, Rt};
 use crate::settings_file::{load_settings, LoadedSettings};
 use crate::shell::{spawn_shell, ShellEvent, ShellHandle};
 use crate::ui::{
-    connect_github, tray_tooltip, BoardModel, CaptureWindow, GhConnector, MainWindow, Problems,
-    SystemHooks, TaskAdded, UiDeps, UiFuture,
+    connect_github, tray_tooltip, BoardModel, BriefingInbox, CaptureWindow, GhConnector,
+    MainWindow, Problems, SystemHooks, TaskAdded, UiDeps, UiFuture,
 };
-use crate::window::{hide_window, show_window};
+use crate::window::show_window;
 
 const APP_TITLE: &str = "Daymark Desktop";
 /// How often the engine checks for a new app day.
@@ -66,6 +64,8 @@ struct AppState {
     main_view: Option<Entity<MainWindow>>,
     /// The quick capture box, created hidden at startup.
     capture: Option<CaptureWindow>,
+    /// A new day's briefing waiting for the main window, and whether that window is on screen.
+    inbox: Entity<BriefingInbox>,
     /// Wakes the board poll loop early (after a settings save).
     wake_board: Arc<tokio::sync::Notify>,
 }
@@ -159,6 +159,7 @@ fn main() {
                 let (engine, rt) = (engine.clone(), rt.clone());
                 cx.new(|cx| BoardModel::new(engine, rt, cx))
             };
+            let inbox = cx.new(|_| BriefingInbox::default());
             cx.set_global(AppState {
                 engine,
                 rt,
@@ -171,6 +172,7 @@ fn main() {
                 main_window: None,
                 main_view: None,
                 capture: None,
+                inbox,
                 wake_board: Arc::new(tokio::sync::Notify::new()),
             });
             if start_hidden {
@@ -248,7 +250,7 @@ fn system_connector() -> GhConnector {
 
 /// Connects GitHub off the UI thread, then runs the day tick and the board poller.
 fn start_engine(cx: &mut App) {
-    let (engine, rt, settings, wake_board, board) = {
+    let (engine, rt, settings, wake_board, board, inbox) = {
         let state = cx.global::<AppState>();
         (
             state.engine.clone(),
@@ -256,6 +258,7 @@ fn start_engine(cx: &mut App) {
             state.settings.clone(),
             state.wake_board.clone(),
             state.board.clone(),
+            state.inbox.clone(),
         )
     };
     // Until discovery answers, the Board says "Connecting to GitHub…" and Refresh waits.
@@ -291,7 +294,12 @@ fn start_engine(cx: &mut App) {
         cx.spawn(async move |cx: &mut AsyncApp| loop {
             let e = tick_engine.clone();
             match tick_rt.run(async move { e.tick().await }).await {
-                Ok(Ok(Some(_))) => tracing::info!("new briefing ready"),
+                // Never shown from here (no notification noise): an open window switches to it,
+                // a hidden one opens on it next time it is shown (Ruling 34).
+                Ok(Ok(Some(briefing))) => {
+                    tracing::info!("new briefing ready for {}", briefing.day);
+                    cx.update(|cx| inbox.update(cx, |i, cx| i.new_briefing(briefing, cx)));
+                }
                 Ok(Ok(None)) => {}
                 Ok(Err(e)) => tracing::warn!("day tick failed: {e}"),
                 Err(e) => tracing::error!("day tick: {e}"),
@@ -414,11 +422,13 @@ fn show_capture(cx: &mut App) {
 // Main window and close-to-tray. GPUI cannot hide a window on Windows, so hide and show go
 // through Win32 `ShowWindow` on the window's HWND (`window.rs`, FINDINGS §4).
 
-/// Shows the main window, opening it if it does not exist.
+/// Shows the main window, opening it if it does not exist: tray Open, a second launch and a
+/// normal startup. A briefing waiting in the inbox is the first thing it shows.
 fn show_main(cx: &mut App) {
     if let Some(handle) = cx.global::<AppState>().main_window {
         let shown = handle.update(cx, |_, window, _| show_window(window));
         if shown.is_ok() {
+            main_shown(cx);
             return;
         }
     }
@@ -433,12 +443,8 @@ fn show_main(cx: &mut App) {
     };
     let deps = ui_deps(cx);
     let mut main_view = None;
+    // Closing hides to the tray (`MainWindow::new` sets that up); tray "Quit" exits.
     let opened = cx.open_window(options, |window, cx| {
-        // Closing hides to the tray; tray "Quit" exits.
-        window.on_window_should_close(cx, |window, _| {
-            hide_window(window);
-            false
-        });
         let view = cx.new(|cx| MainWindow::new(deps, window, cx));
         main_view = Some(view.clone());
         cx.new(|cx| Root::new(view, window, cx))
@@ -448,9 +454,16 @@ fn show_main(cx: &mut App) {
             let state = cx.global_mut::<AppState>();
             state.main_window = Some(handle);
             state.main_view = main_view;
+            main_shown(cx);
         }
         Err(e) => tracing::error!("could not open the main window: {e}"),
     }
+}
+
+/// Tells the inbox the main window is on screen; a waiting briefing opens in it.
+fn main_shown(cx: &mut App) {
+    let inbox = cx.global::<AppState>().inbox.clone();
+    inbox.update(cx, |i, cx| i.set_main_visible(true, cx));
 }
 
 /// What the views need, taken from the app state.
@@ -469,6 +482,7 @@ fn ui_deps(cx: &App) -> UiDeps {
         clock: state.clock.clone(),
         board: state.board.clone(),
         connect_gh: system_connector(),
+        inbox: state.inbox.clone(),
     }
 }
 

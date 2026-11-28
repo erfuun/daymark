@@ -262,15 +262,31 @@ pub(crate) mod testutil {
     }
 
     pub fn harness_no_github(start: &str) -> Harness {
-        build(start, |_| None)
+        harness_no_github_in(tempfile::tempdir().unwrap(), start)
     }
+
+    /// Like [`harness_no_github`], over the store file `t.redb` in `dir`, which the test may
+    /// have filled beforehand (see [`DB_FILE`]).
+    pub fn harness_no_github_in(dir: tempfile::TempDir, start: &str) -> Harness {
+        build_in(dir, start, |_| None)
+    }
+
+    /// The store file's name inside the harness's temp dir.
+    pub const DB_FILE: &str = "t.redb";
 
     fn build(
         start: &str,
         make: impl FnOnce(Arc<FakeGitHub>) -> Option<Arc<dyn GitHubSource>>,
     ) -> Harness {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("t.redb")).unwrap();
+        build_in(tempfile::tempdir().unwrap(), start, make)
+    }
+
+    fn build_in(
+        dir: tempfile::TempDir,
+        start: &str,
+        make: impl FnOnce(Arc<FakeGitHub>) -> Option<Arc<dyn GitHubSource>>,
+    ) -> Harness {
+        let store = Store::open(&dir.path().join(DB_FILE)).unwrap();
         let clock = Arc::new(FakeClock::new(start.parse().unwrap()));
         let gh = Arc::new(FakeGitHub::new());
         let settings = Arc::new(RwLock::new(Settings::default()));
