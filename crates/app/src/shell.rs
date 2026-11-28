@@ -34,6 +34,9 @@ const WM_SHELL_COMMAND: u32 = WM_APP + 1;
 /// Longest the UI thread waits for the shell thread to answer [`ShellHandle::set_hotkey`].
 pub const HOTKEY_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Resource id of the app icon: winresource's `set_icon` embeds it as "1" (`build.rs`).
+const ICON_RESOURCE_ID: u16 = 1;
+/// Fallback tray images: the simplified mark at 16 px and the full mark at 32 px.
 const TRAY_16: &[u8] = include_bytes!("../assets/icons/tray-16.png");
 const TRAY_32: &[u8] = include_bytes!("../assets/icons/tray-32.png");
 
@@ -363,14 +366,38 @@ fn install_hotkey_handler(tx: async_channel::Sender<ShellEvent>) {
     }));
 }
 
-/// The tray icon for the current DPI: 16 px at 100 %, otherwise the 32 px image (Windows
-/// scales it down to 20 or 24 px).
+/// The tray icon for the current DPI. Loaded from the `.ico` that `build.rs` embeds, at the
+/// small-icon size, so Windows picks the matching entry: 16, 20 or 24 px (the simplified mark)
+/// or 32 px and up (the full mark). The process is per-monitor DPI aware (gpui's manifest), so
+/// the metric is the real one. Without the resource (some test builds) the tray PNGs are used.
 fn tray_icon() -> Result<Icon, String> {
     // SAFETY: a plain metric query.
-    let small = unsafe { GetSystemMetrics(SM_CXSMICON) };
-    let png = if small <= 16 { TRAY_16 } else { TRAY_32 };
-    let (rgba, w, h) = decode_png(png)?;
-    Icon::from_rgba(rgba, w, h).map_err(|e| format!("bad tray icon: {e}"))
+    let px = tray_icon_px(unsafe { GetSystemMetrics(SM_CXSMICON) });
+    match Icon::from_resource(ICON_RESOURCE_ID, Some((px, px))) {
+        Ok(icon) => Ok(icon),
+        Err(e) => {
+            tracing::warn!("tray icon resource not loaded ({e}); using the built-in PNG");
+            let (rgba, w, h) = decode_png(fallback_png(px))?;
+            Icon::from_rgba(rgba, w, h).map_err(|e| format!("bad tray icon: {e}"))
+        }
+    }
+}
+
+/// The small-icon size to request, from `GetSystemMetrics(SM_CXSMICON)` (0 on failure).
+fn tray_icon_px(metric: i32) -> u32 {
+    u32::try_from(metric)
+        .ok()
+        .filter(|&px| px > 0)
+        .unwrap_or(16)
+}
+
+/// The fallback PNG for a small-icon size: the simplified mark up to 24 px, the full mark above.
+fn fallback_png(px: u32) -> &'static [u8] {
+    if px <= 24 {
+        TRAY_16
+    } else {
+        TRAY_32
+    }
 }
 
 /// Decodes an 8-bit RGBA PNG.
@@ -492,6 +519,25 @@ mod tests {
             let (rgba, w, h) = decode_png(png).unwrap();
             assert_eq!((w, h), (size, size));
             assert_eq!(rgba.len(), (size * size * 4) as usize);
+        }
+    }
+
+    #[test]
+    fn tray_icon_size_comes_from_the_metric() {
+        assert_eq!(tray_icon_px(16), 16);
+        assert_eq!(tray_icon_px(24), 24);
+        assert_eq!(tray_icon_px(32), 32);
+        assert_eq!(tray_icon_px(0), 16, "metric failed");
+        assert_eq!(tray_icon_px(-1), 16);
+    }
+
+    #[test]
+    fn fallback_uses_the_small_mark_up_to_24_px() {
+        for px in [16, 20, 24] {
+            assert!(fallback_png(px) == TRAY_16, "{px}");
+        }
+        for px in [32, 40] {
+            assert!(fallback_png(px) == TRAY_32, "{px}");
         }
     }
 

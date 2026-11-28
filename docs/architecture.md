@@ -181,8 +181,12 @@ below (16, 20 and 24 px in the `.ico`, and `tray-16.png`) come from the small
 mark, where the full mark's rays and check mark would vanish; 32 px and up
 come from the full mark. `crates/app/build.rs` embeds
 `daymark.ico` as resource 1, which gpui-pre-windows loads for its windows,
-plus the "Daymark Desktop" version info. The tray uses `tray-16.png` at
-100 % scaling and `tray-32.png` above it.
+plus the "Daymark Desktop" version info. The tray loads that same icon
+resource at the `SM_CXSMICON` size, so Windows picks the DPI-matched entry
+(the small mark at 16 to 24 px, the full mark from 32 px). The process is per-
+monitor DPI aware through gpui's manifest, so the metric is real. If the
+resource cannot be loaded (some test builds), it falls back to `tray-16.png`
+up to 24 px and `tray-32.png` above.
 
 ## Files on disk
 

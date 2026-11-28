@@ -111,9 +111,10 @@ and restart.
 ### Icons
 
 - The tray icon is readable at 100 % and 150 % scaling on both the light and
-  the dark taskbar. At 100 % the tray shows the simplified small mark (sun
-  disc and one wave): the sun and the wave are distinct and there is no grey
-  halo or speckle around them. Above 100 % it shows the full mark.
+  the dark taskbar. At 100 %, 125 % and 150 % (16, 20 and 24 px) the tray
+  shows the simplified small mark (sun disc and one wave): the sun and the
+  wave are distinct and there is no grey halo or speckle around them. At
+  200 % and above it shows the full mark.
 - `daymark.exe` shows the icon in Explorer.
 - The main window (and, once it exists, the capture window) shows the icon
   in the taskbar and the title bar.
