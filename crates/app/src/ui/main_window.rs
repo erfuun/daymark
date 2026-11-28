@@ -153,12 +153,26 @@ impl MainWindow {
         board_badge(connected, self.deps.board.read(cx).snapshot())
     }
 
-    /// Takes the inbox's briefing once the window is on screen, and opens it.
+    /// Takes the inbox's briefing once the window is on screen, opens it and records it as
+    /// seen, so a restart does not offer it again (Ruling 35). Every briefing from the inbox
+    /// comes through here, so Dismiss needs no record of its own.
     fn take_briefing(&mut self, cx: &mut Context<Self>) {
         let inbox = self.deps.inbox.clone();
-        if let Some(briefing) = inbox.update(cx, |i, _| i.take_if_visible()) {
-            self.open_briefing(briefing, cx);
-        }
+        let Some(briefing) = inbox.update(cx, |i, _| i.take_if_visible()) else {
+            return;
+        };
+        let (engine, day) = (self.deps.engine.clone(), briefing.day);
+        let mark = self
+            .deps
+            .rt
+            .run(async move { engine.mark_briefing_seen(day) });
+        cx.spawn(async move |_, _| match mark.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!("could not record the briefing for {day} as seen: {e}"),
+            Err(e) => tracing::error!("briefing seen: {e}"),
+        })
+        .detach();
+        self.open_briefing(briefing, cx);
     }
 
     /// Shows a new day's briefing on Briefings.

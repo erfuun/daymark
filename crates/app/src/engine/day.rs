@@ -87,6 +87,22 @@ impl Engine {
         self.store.briefing(day)
     }
 
+    /// Today's stored briefing, if the user has not seen it yet. Older days never count: a
+    /// briefing the user missed yesterday is in the history, not a first screen.
+    pub fn unseen_briefing_today(&self) -> Result<Option<Briefing>, StoreError> {
+        let today = self.today();
+        if self.store.briefing_seen()? == Some(today) {
+            return Ok(None);
+        }
+        self.store.briefing(today)
+    }
+
+    /// Records that the user has seen the briefing for `day`, so a restart does not show it
+    /// as the first screen again.
+    pub fn mark_briefing_seen(&self, day: Date) -> Result<(), StoreError> {
+        self.store.set_briefing_seen(day)
+    }
+
     async fn compose(
         &self,
         today: Date,
@@ -133,6 +149,31 @@ mod tests {
     use jiff::ToSpan;
 
     use crate::engine::testutil::*;
+
+    #[tokio::test]
+    async fn unseen_briefing_is_today_only_until_seen() {
+        let h = harness(DAY1);
+        h.engine.tick().await.unwrap();
+        assert_eq!(
+            h.engine.unseen_briefing_today().unwrap(),
+            None,
+            "none built"
+        );
+        h.clock.advance(1.day());
+        let b = h.engine.tick().await.unwrap().expect("briefing");
+        assert_eq!(h.engine.unseen_briefing_today().unwrap(), Some(b.clone()));
+        h.engine.mark_briefing_seen(b.day).unwrap();
+        assert_eq!(h.engine.unseen_briefing_today().unwrap(), None);
+
+        // Yesterday's unseen briefing is not offered: today has none.
+        let h = harness(DAY1);
+        h.engine.tick().await.unwrap();
+        h.clock.advance(1.day());
+        h.engine.tick().await.unwrap().expect("briefing");
+        h.clock.advance(1.day());
+        h.engine.store.apply_rollover(h.engine.today()).unwrap();
+        assert_eq!(h.engine.unseen_briefing_today().unwrap(), None);
+    }
 
     #[tokio::test]
     async fn first_run_sets_marker_no_briefing() {

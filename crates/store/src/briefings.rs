@@ -1,4 +1,5 @@
-//! Stored briefings (one per app day) and the "last briefing shown" marker.
+//! Stored briefings (one per app day), the "last briefing built" marker and the day whose
+//! briefing the user has seen.
 //!
 //! The `briefings` table is keyed by the ISO date text `YYYY-MM-DD`, which
 //! sorts the same as the dates themselves, so a reverse scan is newest first.
@@ -15,6 +16,9 @@ use crate::Store;
 
 /// Meta key holding when the last briefing was shown, a postcard `Timestamp`.
 const LAST_BRIEFING_KEY: &str = "last_briefing_at";
+/// Meta key holding the app day whose briefing was last shown to the user, a postcard `Date`.
+/// Absent until the first one is shown; no schema change (meta values are per key).
+const BRIEFING_SEEN_KEY: &str = "briefing_seen";
 
 fn key(day: Date) -> String {
     day.to_string()
@@ -69,6 +73,19 @@ impl Store {
     pub fn set_last_briefing_at(&self, t: Timestamp) -> Result<(), StoreError> {
         let tx = self.db().begin_write()?;
         set_meta(&tx, LAST_BRIEFING_KEY, &t)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The app day whose briefing the user last saw, if any.
+    pub fn briefing_seen(&self) -> Result<Option<Date>, StoreError> {
+        get_meta(&self.db().begin_read()?, BRIEFING_SEEN_KEY)
+    }
+
+    /// Records that the user has seen the briefing for `day`.
+    pub fn set_briefing_seen(&self, day: Date) -> Result<(), StoreError> {
+        let tx = self.db().begin_write()?;
+        set_meta(&tx, BRIEFING_SEEN_KEY, &day)?;
         tx.commit()?;
         Ok(())
     }

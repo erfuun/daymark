@@ -185,13 +185,26 @@ gpui-component's `Root`, as in the app.
   - **Bad store rows.** These tests write rows with `redb` into a store file
     before the engine opens it (`store_with`, `harness_no_github_in`). A
     briefing that does not decode shows "Could not load the briefing for
-    2026-03-02: ..." in its place; the list stays, and the good day still
-    opens. A key that is not a date fails `briefing_days`. Its error shows
-    where the list would be, and a new day's briefing still shows beside it.
-  - **Parity.** A plain unit test turns the view's sections back into
-    Markdown and checks them against `briefing_markdown` for a full briefing,
+    2026-03-02: ..." in its place, with a Dismiss button that goes to Today;
+    the list stays, and the good day still opens. A key that is not a date
+    fails `briefing_days`. Its error shows where the list would be, and a new
+    day's briefing still shows beside it.
+  - **Restarts (Ruling 35).** `briefed_store` builds day 2's briefing with a
+    plain engine, as a run that stayed in the tray would. It closes the
+    engine, and a fresh `Setup` opens the same file later that day. The test
+    runs that run's first tick (it builds nothing), then `restore_unseen` as
+    main.rs does. With no `briefing_seen` recorded, the briefing waits in the
+    inbox, the first show opens on Briefings, and opening it records the day
+    as seen. With the day already seen, nothing waits and the first show
+    stays on Today. Engine and store tests cover `unseen_briefing_today`
+    (today only, never an older day) and the `briefing_seen` round trip,
+    including the absent key in an existing file.
+  - **Parity (model level).** A plain unit test compares the view model, not
+    the drawn text: it turns the output of `sections()` back into Markdown
+    and checks it against `briefing_markdown`. The cases are a full briefing,
     one with no GitHub, one with each Waiting figure missing, and one that is
-    empty.
+    empty. The drawn lines come from the same `sections()` output, and the
+    GPUI tests above check a sample of them on screen.
 - `runtime`: `wait_or_wake` sleeps the full wait, or ends early (and at once
   for a notification sent before it starts). `run_blocking` returns the
   value, times out, or reports a panic.
@@ -419,6 +432,12 @@ in Settings afterwards.
 9. (release build, autostart) Sign out and back in to Windows after the day
    start. Daymark starts in the tray with no window. Open it from the tray:
    the briefing is the first screen.
+10. Ruling 35, restart before the first open. Get a new briefing as in item
+    2 with the window in the tray, but quit from the tray before opening it.
+    Start Daymark again. Within a minute of startup the window switches to
+    the briefing. With `--autostart`, it is instead the first screen of the
+    first tray open. Open it once, quit and start again: it now stays on
+    Today, and the briefing is under Briefings.
 
 ### Icons
 

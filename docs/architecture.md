@@ -412,6 +412,19 @@ tray; `MainWindow::new` installs that close handler.
     and switches to Briefings. An open window switches at once. A hidden one
     switches the next time it is shown. After a login start, the window is
     created on the first open and switches then.
+  - **Across restarts (Ruling 35).** Opening a briefing from the inbox
+    (`MainWindow::take_briefing`) records its day as seen, through
+    `Engine::mark_briefing_seen` on the runtime. The record is the store's
+    `briefing_seen` meta key, a postcard `Date` stored like
+    `last_briefing_at`. It is absent in older files, which reads as never
+    seen, so there is no schema change. After a run's first tick, if that
+    tick built nothing, main.rs calls `BriefingInbox::restore_unseen`. That
+    reads `Engine::unseen_briefing_today` (today's stored briefing, unless
+    today is the seen day) and puts it in the inbox if nothing is waiting
+    there. Older days are never offered. A briefing built while in the tray
+    therefore stays the first screen even if Daymark restarts before the
+    window is opened. Dismiss needs no record of its own, because every inbox
+    briefing goes through `take_briefing`.
 - **Poll loop while disconnected.** While the engine has no GitHub source,
   the poll loop in `main.rs` does not call `refresh_board` and logs nothing.
   It waits on `wake_board`. A settings save also wakes it; it finds GitHub

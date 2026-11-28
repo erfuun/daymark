@@ -5,8 +5,11 @@
 //!
 //! A new day's briefing goes through [`BriefingInbox`] (Ruling 34). It never shows or raises
 //! the window itself: an open window switches to it, and a hidden one (in the tray, or not yet
-//! created after a login start) opens on it the next time it is shown.
+//! created after a login start) opens on it the next time it is shown. Opening it records the
+//! day as seen in the store, and a new run offers today's briefing again until it has been seen
+//! (Ruling 35), so a restart before the first open does not lose the first screen.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use daymark_core::{briefing_markdown, Briefing};
@@ -19,6 +22,8 @@ use gpui_component::{h_flex, v_flex, ActiveTheme as _};
 use jiff::civil::Date;
 
 use super::UiDeps;
+use crate::engine::Engine;
+use crate::runtime::Rt;
 
 /// How long "Copied" shows after Copy as Markdown.
 const COPIED_FOR: Duration = Duration::from_secs(2);
@@ -69,6 +74,37 @@ impl BriefingInbox {
         } else {
             None
         }
+    }
+
+    /// Offers today's stored briefing again if the user has not seen it: it was built by an
+    /// earlier run (in the tray) that ended before the window was opened. main.rs calls this
+    /// after a run's first tick when that tick built nothing. Older days are never offered,
+    /// and a briefing already waiting is kept.
+    pub fn restore_unseen(&mut self, engine: Arc<Engine>, rt: Rt, cx: &mut Context<Self>) {
+        let load = rt.run(async move { engine.unseen_briefing_today() });
+        cx.spawn(async move |this, cx| {
+            let unseen = match load.await {
+                Ok(Ok(unseen)) => unseen,
+                Ok(Err(e)) => {
+                    tracing::warn!("could not check for an unseen briefing: {e}");
+                    None
+                }
+                Err(e) => {
+                    tracing::error!("unseen briefing: {e}");
+                    None
+                }
+            };
+            let Some(briefing) = unseen else {
+                return;
+            };
+            let _ = this.update(cx, |inbox, cx| {
+                if inbox.pending.is_none() {
+                    tracing::info!("today's briefing ({}) has not been seen yet", briefing.day);
+                    inbox.new_briefing(briefing, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Forgets the waiting briefing (Dismiss).
@@ -385,6 +421,15 @@ impl BriefingView {
         cx.emit(BriefingDismissed);
     }
 
+    fn dismiss_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div().debug_selector(|| "briefing-dismiss".into()).child(
+            Button::new("briefing-dismiss")
+                .primary()
+                .label("Dismiss")
+                .on_click(cx.listener(|this, _, _, cx| this.dismiss(cx))),
+        )
+    }
+
     fn render_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (muted, danger, active, hover) = (
@@ -486,14 +531,7 @@ impl BriefingView {
                                 .on_click(cx.listener(|this, _, _, cx| this.copy_markdown(cx))),
                         ),
                     )
-                    .child(
-                        div().debug_selector(|| "briefing-dismiss".into()).child(
-                            Button::new("briefing-dismiss")
-                                .primary()
-                                .label("Dismiss")
-                                .on_click(cx.listener(|this, _, _, cx| this.dismiss(cx))),
-                        ),
-                    ),
+                    .child(self.dismiss_button(cx)),
             )
             .children(sections(briefing).into_iter().map(|part| {
                 let title = part.title;
@@ -539,10 +577,16 @@ impl Render for BriefingView {
                 .child(NOTHING_YET)
                 .into_any_element(),
             Shown::Loading => div().text_color(muted).child("Loading…").into_any_element(),
-            Shown::Failed(e) => div()
-                .debug_selector(|| "briefing-error".into())
-                .text_color(danger)
-                .child(e.clone())
+            Shown::Failed(e) => v_flex()
+                .gap_3()
+                .items_start()
+                .child(
+                    div()
+                        .debug_selector(|| "briefing-error".into())
+                        .text_color(danger)
+                        .child(e.clone()),
+                )
+                .child(self.dismiss_button(cx))
                 .into_any_element(),
             Shown::Briefing { briefing, kind } => {
                 self.render_briefing(briefing, *kind, cx).into_any_element()
@@ -615,7 +659,7 @@ mod tests {
     use jiff::{Timestamp, ToSpan};
 
     use super::*;
-    use crate::engine::testutil::{harness_no_github_in, DAY1, DB_FILE};
+    use crate::engine::testutil::{harness_no_github_in, Harness, DAY1, DB_FILE};
     use crate::ui::main_window::{MainWindow, Section};
     use crate::ui::test_support::{center, draw, open, setup, setup_from, Setup};
     use crate::window::show_window;
@@ -1002,6 +1046,15 @@ mod tests {
         assert!(cx.debug_bounds("briefing-error").is_some());
         assert!(cx.debug_bounds("history-2026-03-02").is_some());
 
+        // The error has a way out too.
+        let at = center(cx, "briefing-dismiss");
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(section(&main, cx), Section::Today);
+        main.update(cx, |m, cx| m.show_section(Section::Briefings, cx));
+        cx.run_until_parked();
+        draw(cx);
+
         let at = center(cx, "history-2026-03-01");
         cx.simulate_click(at, Modifiers::none());
         cx.run_until_parked();
@@ -1031,6 +1084,82 @@ mod tests {
         draw(cx);
         assert!(cx.debug_bounds("history-error").is_some());
         assert!(cx.debug_bounds("Done: Write ADRs").is_some());
+    }
+
+    /// Later on day 2 (`DAY1` plus a day is 09:00): the app has restarted.
+    const DAY2_LATER: &str = "2026-03-03T09:05:00+03:30[Asia/Tehran]";
+
+    /// A store file in which day 2's briefing was built (by a run that stayed in the tray),
+    /// and `seen` says whether the user then saw it. The engine is closed again, as by a
+    /// restart.
+    async fn briefed_store(seen: bool) -> (tempfile::TempDir, Briefing) {
+        let h = harness_no_github_in(tempfile::tempdir().unwrap(), DAY1);
+        let e = &h.engine;
+        assert!(e.tick().await.unwrap().is_none());
+        let done = e.add_task("Write ADRs", e.today()).unwrap();
+        e.complete_task(done.id).unwrap();
+        h.clock.advance(1.day());
+        let b = e.tick().await.unwrap().expect("day 2's briefing");
+        if seen {
+            // What `MainWindow::take_briefing` records when it opens the briefing.
+            e.mark_briefing_seen(b.day).unwrap();
+        }
+        let Harness { engine, _dir, .. } = h;
+        drop(engine);
+        (_dir, b)
+    }
+
+    /// What main.rs does after the first tick of a run, when that tick built nothing.
+    fn restore_unseen(s: &Setup, cx: &mut TestAppContext) {
+        let (engine, rt) = (s.deps.engine.clone(), s.deps.rt.clone());
+        s.deps
+            .inbox
+            .update(cx, |i, cx| i.restore_unseen(engine, rt, cx));
+        cx.run_until_parked();
+    }
+
+    /// Ruling 35: built while in the tray, then a restart before the first open. The first
+    /// open of the day still starts on the briefing, and that is recorded.
+    #[gpui::test]
+    async fn unseen_briefing_is_the_first_screen_after_a_restart(cx: &mut TestAppContext) {
+        let (dir, b) = briefed_store(false).await;
+        let s = setup_from(cx, harness_no_github_in(dir, DAY2_LATER));
+        assert!(
+            s.deps.engine.tick().await.unwrap().is_none(),
+            "already built"
+        );
+        restore_unseen(&s, cx);
+        assert_eq!(
+            s.deps.inbox.read_with(cx, |i, _| i.pending().cloned()),
+            Some(b.clone())
+        );
+
+        let (main, cx) = open_main(cx, &s);
+        assert_eq!(
+            section(&main, cx),
+            Section::Today,
+            "not shown before the open"
+        );
+        show_main(&s, cx);
+        assert_eq!(section(&main, cx), Section::Briefings);
+        draw(cx);
+        assert!(cx.debug_bounds("Done: Write ADRs").is_some());
+        // Seen now: the next restart does not offer it again.
+        assert_eq!(s.deps.engine.unseen_briefing_today().unwrap(), None);
+    }
+
+    /// Once seen, a restart opens on Today.
+    #[gpui::test]
+    async fn seen_briefing_is_not_the_first_screen_after_a_restart(cx: &mut TestAppContext) {
+        let (dir, _) = briefed_store(true).await;
+        let s = setup_from(cx, harness_no_github_in(dir, DAY2_LATER));
+        assert!(s.deps.engine.tick().await.unwrap().is_none());
+        restore_unseen(&s, cx);
+        assert!(s.deps.inbox.read_with(cx, |i, _| i.pending().is_none()));
+
+        let (main, cx) = open_main(cx, &s);
+        show_main(&s, cx);
+        assert_eq!(section(&main, cx), Section::Today);
     }
 
     /// The sections as Markdown, built only from what the view shows.

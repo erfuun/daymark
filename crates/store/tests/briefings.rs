@@ -139,6 +139,17 @@ fn board_overwrite_replaces() {
 }
 
 #[test]
+fn briefing_seen_roundtrip() {
+    let (_d, s) = store();
+    // Absent in every existing file: reads as never seen.
+    assert_eq!(s.briefing_seen().unwrap(), None);
+    s.set_briefing_seen(date(2026, 11, 27)).unwrap();
+    assert_eq!(s.briefing_seen().unwrap(), Some(date(2026, 11, 27)));
+    s.set_briefing_seen(date(2026, 11, 28)).unwrap();
+    assert_eq!(s.briefing_seen().unwrap(), Some(date(2026, 11, 28)));
+}
+
+#[test]
 fn last_briefing_at_roundtrip() {
     let (_d, s) = store();
     assert_eq!(s.last_briefing_at().unwrap(), None);

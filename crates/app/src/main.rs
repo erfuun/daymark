@@ -291,18 +291,32 @@ fn start_engine(cx: &mut App) {
 
         // Ticks start after discovery, so a briefing built at startup can include merged PRs.
         let (tick_engine, tick_rt) = (engine.clone(), rt.clone());
+        let mut first_tick = true;
         cx.spawn(async move |cx: &mut AsyncApp| loop {
             let e = tick_engine.clone();
-            match tick_rt.run(async move { e.tick().await }).await {
+            let built = match tick_rt.run(async move { e.tick().await }).await {
                 // Never shown from here (no notification noise): an open window switches to it,
                 // a hidden one opens on it next time it is shown (Ruling 34).
                 Ok(Ok(Some(briefing))) => {
                     tracing::info!("new briefing ready for {}", briefing.day);
                     cx.update(|cx| inbox.update(cx, |i, cx| i.new_briefing(briefing, cx)));
+                    true
                 }
-                Ok(Ok(None)) => {}
-                Ok(Err(e)) => tracing::warn!("day tick failed: {e}"),
-                Err(e) => tracing::error!("day tick: {e}"),
+                Ok(Ok(None)) => false,
+                Ok(Err(e)) => {
+                    tracing::warn!("day tick failed: {e}");
+                    false
+                }
+                Err(e) => {
+                    tracing::error!("day tick: {e}");
+                    false
+                }
+            };
+            // Today's briefing may have been built by an earlier run that ended before the
+            // window was opened: offer it again until it has been seen (Ruling 35).
+            if std::mem::take(&mut first_tick) && !built {
+                let (e, rt) = (tick_engine.clone(), tick_rt.clone());
+                cx.update(|cx| inbox.update(cx, |i, cx| i.restore_unseen(e, rt, cx)));
             }
             // Rollover may have moved tasks onto today: the lists re-read after every tick.
             cx.update(|cx| {
