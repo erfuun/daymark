@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use daymark_core::{Settings, SettingsError, SystemClock};
 use daymark_github::{GhError, GitHubClient, GitHubSource, SystemRunner};
-use daymark_store::Store;
+use daymark_store::{Store, StoreError};
 use gpui::{
     div, prelude::*, px, size, App, AsyncApp, Bounds, Global, QuitMode, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
@@ -28,7 +28,9 @@ use gpui::{
 use gpui_component::{button::Button, v_flex, Root};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOW};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    IsIconic, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
+};
 
 use crate::engine::Engine;
 use crate::paths::AppPaths;
@@ -102,6 +104,8 @@ fn main() {
         Err(e) => return fatal(e),
     };
     let hotkey = settings.hotkey.clone();
+    // Started by the Run entry at login: stay in the tray until the user opens the window.
+    let start_hidden = autostart::launched_at_login(std::env::args());
     #[cfg_attr(debug_assertions, allow(unused_variables))]
     let autostart = settings.autostart;
     let settings = Arc::new(RwLock::new(settings));
@@ -149,7 +153,11 @@ fn main() {
         .run(move |cx| {
             gpui_component::init(cx);
             cx.set_global(state);
-            show_main(cx);
+            if start_hidden {
+                tracing::info!("started at login; staying in the tray");
+            } else {
+                show_main(cx);
+            }
             listen_to_shell(cx, rx);
             start_engine(cx);
         });
@@ -194,25 +202,27 @@ fn start_engine(cx: &mut App) {
     cx.spawn(async move |cx: &mut AsyncApp| {
         // `GitHubClient::new` runs `gh` synchronously: keep it on the blocking pool, and give
         // up waiting after a while so a hung `gh` cannot hold back the day tick.
-        let client = rt
-            .run(async {
+        // The engine's locks are only taken on the runtime, never on this (UI) thread.
+        let connect_engine = engine.clone();
+        let connected = rt
+            .run(async move {
                 let discover =
                     tokio::task::spawn_blocking(|| GitHubClient::new(Arc::new(SystemRunner), None));
-                match tokio::time::timeout(GH_DISCOVERY_TIMEOUT, discover).await {
+                let client = match tokio::time::timeout(GH_DISCOVERY_TIMEOUT, discover).await {
                     Ok(Ok(result)) => result,
                     Ok(Err(e)) => Err(GhError::Network(format!("token discovery failed: {e}"))),
                     Err(_) => Err(GhError::Network(format!(
                         "gh did not answer within {} s",
                         GH_DISCOVERY_TIMEOUT.as_secs()
                     ))),
-                }
+                }?;
+                connect_engine.set_github(Some(Arc::new(client) as Arc<dyn GitHubSource>));
+                Ok(())
             })
-            .await;
-        match client {
-            Ok(client) => {
-                tracing::info!("GitHub connected");
-                engine.set_github(Some(Arc::new(client) as Arc<dyn GitHubSource>));
-            }
+            .await
+            .unwrap_or_else(|e| Err(GhError::Network(e.to_string())));
+        match connected {
+            Ok(()) => tracing::info!("GitHub connected"),
             Err(e) => {
                 tracing::warn!("GitHub not connected: {e}");
                 cx.update(|cx| {
@@ -227,9 +237,10 @@ fn start_engine(cx: &mut App) {
         cx.spawn(async move |cx: &mut AsyncApp| loop {
             let e = tick_engine.clone();
             match tick_rt.run(async move { e.tick().await }).await {
-                Ok(Some(_)) => tracing::info!("new briefing ready"),
-                Ok(None) => {}
-                Err(e) => tracing::warn!("day tick failed: {e}"),
+                Ok(Ok(Some(_))) => tracing::info!("new briefing ready"),
+                Ok(Ok(None)) => {}
+                Ok(Err(e)) => tracing::warn!("day tick failed: {e}"),
+                Err(e) => tracing::error!("day tick: {e}"),
             }
             cx.background_executor().timer(TICK_EVERY).await;
         })
@@ -237,15 +248,29 @@ fn start_engine(cx: &mut App) {
 
         loop {
             let e = engine.clone();
-            let wait = match rt.run(async move { e.refresh_board().await }).await {
-                Ok(snapshot) => engine.next_refresh_in(&snapshot),
-                Err(e) => {
+            let refreshed = rt
+                .run(async move {
+                    let snapshot = e.refresh_board().await?;
+                    Ok::<_, StoreError>(e.next_refresh_in(&snapshot))
+                })
+                .await;
+            let wait = match refreshed {
+                Ok(Ok(wait)) => Some(wait),
+                Ok(Err(e)) => {
                     tracing::warn!("board refresh failed: {e}");
-                    let poll = settings.read().expect("settings lock").poll_interval_secs;
-                    Duration::from_secs(poll)
+                    None
+                }
+                Err(e) => {
+                    tracing::error!("board refresh: {e}");
+                    None
                 }
             };
-            tracing::info!("board refreshed; next refresh in {} s", wait.as_secs());
+            // After a failure, wait one poll interval and try again.
+            let wait = wait.unwrap_or_else(|| {
+                let settings = settings.read().unwrap_or_else(|e| e.into_inner());
+                Duration::from_secs(settings.poll_interval_secs)
+            });
+            tracing::info!("next board refresh in {} s", wait.as_secs());
             cx.background_executor().timer(wait).await;
         }
     })
@@ -276,8 +301,17 @@ fn show_main(cx: &mut App) {
     if let Some(handle) = cx.global::<AppState>().main_window {
         let shown = handle.update(cx, |_, window, _| {
             if let Some(hwnd) = hwnd_of(window) {
-                // SAFETY: as in `hide_window`.
-                unsafe { ShowWindow(hwnd, SW_SHOW) };
+                // SAFETY: as in `hide_window`. A minimized window needs SW_RESTORE to come back.
+                unsafe {
+                    ShowWindow(
+                        hwnd,
+                        if IsIconic(hwnd) != 0 {
+                            SW_RESTORE
+                        } else {
+                            SW_SHOW
+                        },
+                    )
+                };
             }
             window.activate_window();
             window.refresh();

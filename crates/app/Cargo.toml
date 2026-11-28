@@ -27,7 +27,7 @@ async-channel = { workspace = true }
 raw-window-handle = { workspace = true }
 tray-icon = { workspace = true }
 global-hotkey = { workspace = true }
-auto-launch = { workspace = true }
+windows-registry = { workspace = true }
 dirs = { workspace = true }
 png = { workspace = true }
 windows-sys = { workspace = true, features = [

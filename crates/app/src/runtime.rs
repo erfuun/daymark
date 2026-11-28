@@ -48,12 +48,9 @@ impl Rt {
     }
 
     /// Runs `f` on the runtime and returns a future, awaitable from any executor (including
-    /// GPUI's), that resolves to its output.
-    ///
-    /// # Panics
-    ///
-    /// The returned future panics if `f` panics or the runtime shuts down before `f` finishes.
-    pub fn run<F>(&self, f: F) -> impl Future<Output = F::Output> + 'static
+    /// GPUI's), that resolves to its output, or to [`TaskFailed`] if `f` panicked or the
+    /// runtime shut down first. A panic in `f` never reaches the awaiting (UI) thread.
+    pub fn run<F>(&self, f: F) -> impl Future<Output = Result<F::Output, TaskFailed>> + 'static
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
@@ -62,9 +59,14 @@ impl Rt {
         self.0.spawn(async move {
             let _ = tx.send(f.await);
         });
-        async move { rx.await.expect("runtime task panicked or was cancelled") }
+        async move { rx.await.map_err(|_| TaskFailed) }
     }
 }
+
+/// A task handed to [`Rt::run`] panicked or was dropped before finishing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a background task failed (it panicked or the runtime stopped)")]
+pub struct TaskFailed;
 
 #[cfg(test)]
 mod tests {
@@ -84,7 +86,7 @@ mod tests {
         let other = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let thread = other.block_on(fut);
+        let thread = other.block_on(fut).unwrap();
         assert_eq!(thread.as_deref(), Some("daymark-tokio"));
     }
 
@@ -95,6 +97,23 @@ mod tests {
         let other = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        assert_eq!(other.block_on(fut), 42);
+        assert_eq!(other.block_on(fut), Ok(42));
+    }
+
+    #[test]
+    fn a_panicking_task_yields_an_error() {
+        let rt = Rt::start().unwrap();
+        let fut = rt.run(async {
+            if std::hint::black_box(true) {
+                panic!("boom (expected by this test)");
+            }
+            1
+        });
+        let other = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert_eq!(other.block_on(fut), Err(TaskFailed));
+        // The runtime survives the panic.
+        assert_eq!(other.block_on(rt.run(async { 2 })), Ok(2));
     }
 }

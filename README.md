@@ -33,9 +33,10 @@ window and the tray tooltip, and you can set another one in `settings.toml`
 - Logs: `%LOCALAPPDATA%\Daymark\logs\`
 
 If `settings.toml` has a mistake, Daymark leaves the file as it is, runs on
-the defaults and shows the error. Release builds start with Windows (the
-`Daymark Desktop` entry under `HKCU\...\CurrentVersion\Run`); set
-`autostart = false` to turn that off.
+the defaults and shows the error. Release builds start with Windows, in the
+tray with no window (the `Daymark Desktop` entry under
+`HKCU\...\CurrentVersion\Run`); set `autostart = false` to turn that off. If
+you disable Daymark in Task Manager's Startup apps instead, it stays disabled.
 
 ## Development
 

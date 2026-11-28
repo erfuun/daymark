@@ -56,7 +56,9 @@ fast and `daymark-github` needs no delay option.
 The shell's pure parts are unit-tested in `crates/app`: settings file load and
 save (`settings_file`), paths (`paths`), the log filter (`logging`, which
 asserts the HTTP crates stay off at every level), hotkey parsing with its
-fallback and the tray tooltip (`shell`), the tokio bridge (`runtime`) and the
+fallback and the tray tooltip (`shell`), the Run-value decision and the
+`--autostart` flag (`autostart`), the tokio bridge including a panicking task
+(`runtime`) and the
 single-instance mutex and show-window event (`single_instance`, with
 test-only object names so a running Daymark is not disturbed). Nothing in the
 suite creates a tray icon, registers a hotkey or touches the registry.
@@ -92,12 +94,19 @@ and restart.
    mouse-over.
 6. (release build) The value `Daymark Desktop` appears under
    `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, holding the quoted
-   path of `daymark.exe`. Debug builds never write it.
+   path of `daymark.exe` followed by `--autostart`. Debug builds never write
+   it. Disable Daymark in Task Manager's Startup apps, quit and relaunch: it
+   stays disabled (Daymark never touches `Explorer\StartupApproved\Run`).
+   Running `daymark.exe --autostart` starts in the tray with no window; tray
+   Open shows it.
 7. A log file `daymark.<date>.log` exists under
    `%LOCALAPPDATA%\Daymark\logs` and contains no `gho_` and no
    `authorization`.
 8. (release build) No console window appears on launch, at login autostart,
-   or when the board refreshes (which runs `gh`).
+   or when the board refreshes (which runs `gh`). At login the main window
+   stays hidden until opened from the tray.
+9. Minimize the main window, then tray, Open: it is restored, not left
+   minimized.
 
 ### Icons
 

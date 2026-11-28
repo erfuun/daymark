@@ -34,7 +34,9 @@ planned for v2 (see ADR 0004).
 - **tokio runtime thread:** a 2-worker runtime on its own thread
   (`runtime.rs`). GPUI tasks hand work to it with `Rt::run`, which returns a
   future GPUI can await (a oneshot bridge). The engine, octocrab and the `gh`
-  token lookup (`spawn_blocking`) all run there, never on the UI thread.
+  token lookup (`spawn_blocking`) all run there, never on the UI thread. A
+  task that panics resolves to `Err(TaskFailed)` instead of panicking the UI
+  thread; the tick and refresh loops log it and carry on.
 - **Background tasks:** GitHub polling runs off the UI thread and posts results
   to the foreground.
 - **Close-to-tray:** closing the main window hides it; tray "Quit" exits.
@@ -106,20 +108,27 @@ and every 60 s, and `refresh_board` at once and then again after
 `next_refresh_in(&snapshot)`. Starting the tick after discovery means a
 briefing built at startup can include merged PRs.
 
-In release builds, startup also calls `set_autostart(settings.autostart)`,
-which writes or removes the `Daymark Desktop` value (quoted exe path) under
-`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` through `auto-launch`.
-Debug builds never touch the registry.
+In release builds, startup also calls `set_autostart(settings.autostart)`. It
+manages only the `Daymark Desktop` value under
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (through
+`windows-registry`): enabled, it writes `"<exe>" --autostart` when the value is
+missing or different; disabled, it deletes the value. It never touches
+`Explorer\StartupApproved\Run`, where Task Manager records "Disabled", so a
+Task Manager disable is respected. A launch with `--autostart` skips opening
+the main window and starts in the tray; tray Open and a second launch still
+show it. Debug builds never touch the registry.
 
 ### Single instance
 
 The first instance creates the named mutex `Local\Daymark.SingleInstance`
 and the auto-reset event `Local\Daymark.ShowWindow`. A second launch finds the
-mutex taken, calls `AllowSetForegroundWindow(ASFW_ANY)`, sets the event and
-exits. A small watcher thread in the first instance waits on the event and
-sends `ShellEvent::TrayOpen`, so a second launch shows the main window the
-same way the tray does. An auto-reset event stays set until someone waits, so
-a launch during the first instance's startup is not lost.
+mutex taken, calls `AllowSetForegroundWindow(ASFW_ANY)`, opens or creates the
+event with `CreateEventW`, sets it and exits. A small watcher thread in the
+first instance waits on the event and sends `ShellEvent::TrayOpen`, so a
+second launch shows the main window the same way the tray does. An auto-reset
+event stays set until someone waits, and a second launch that had to create
+the event keeps it open for 3 s, so a launch during the first instance's
+startup is not lost.
 
 ### Shell thread interface
 
@@ -131,7 +140,10 @@ Settings view, and the tray tooltip gets a second line, "No hotkey active".
 The shell thread composes the tooltip from the text the UI sets and the hotkey
 state, so later `set_tooltip` calls cannot drop that note.
 `set_tooltip` and `set_hotkey` queue a command and post a `WM_APP` thread
-message to wake the loop; `set_hotkey` registers the new combo before
+message to wake the loop. The loop drains the queue after every message, since
+the tray menu's modal loop drops thread messages. `set_hotkey` waits at most
+2 s for the answer (otherwise `Err("shell thread busy")`), so the UI thread
+never blocks without a bound. It registers the new combo before
 unregistering the old one, so a failure keeps the old hotkey. On Quit the UI
 calls `ShellHandle::shutdown`, which posts `WM_QUIT` and joins the thread, so
 the tray icon is gone before `cx.quit()`.

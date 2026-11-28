@@ -1,18 +1,20 @@
 //! One Daymark per user session.
 //!
 //! The first instance owns the named mutex `Local\Daymark.SingleInstance` and creates the
-//! auto-reset event `Local\Daymark.ShowWindow`. A second launch fails to take the mutex, sets
-//! the event and exits; a watcher thread in the first instance sees the event and asks the UI to
-//! show the main window. An auto-reset event stays set until someone waits on it, so a signal
-//! sent while the first instance is still starting is not lost.
+//! auto-reset event `Local\Daymark.ShowWindow`. A second launch fails to take the mutex, opens
+//! or creates the event, sets it and exits; a watcher thread in the first instance sees the
+//! event and asks the UI to show the main window. An auto-reset event stays set until someone
+//! waits on it, and a second launch that had to create the event keeps it open for a few
+//! seconds, so a signal sent while the first instance is still starting is not lost.
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
-    INFINITE, SYNCHRONIZATION_SYNCHRONIZE,
+    CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, INFINITE,
+    SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
 
@@ -82,8 +84,12 @@ pub fn acquire_single_instance() -> Option<InstanceGuard> {
 
 /// Asks the running instance to show its main window.
 pub fn signal_running_instance() -> Result<(), String> {
-    signal_named(SHOW_EVENT_NAME)
+    signal_named(SHOW_EVENT_NAME, STARTUP_HOLD)
 }
+
+/// How long a second launch keeps a show-window event it had to create itself, so a first
+/// instance that is still starting can open it (a named event dies with its last handle).
+const STARTUP_HOLD: Duration = Duration::from_secs(3);
 
 fn acquire_named(mutex_name: &str, event_name: &str) -> Option<InstanceGuard> {
     // SAFETY: plain Win32 calls; names are NUL-terminated and outlive the calls.
@@ -112,17 +118,23 @@ fn acquire_named(mutex_name: &str, event_name: &str) -> Option<InstanceGuard> {
     }
 }
 
-fn signal_named(event_name: &str) -> Result<(), String> {
+fn signal_named(event_name: &str, hold: Duration) -> Result<(), String> {
     // SAFETY: plain Win32 calls; the handle is closed before returning.
     unsafe {
         // We were just launched by the user, so we may hand our foreground right to the first
         // instance; without it Windows may only flash its taskbar button.
         AllowSetForegroundWindow(ASFW_ANY);
-        let event = OpenEventW(EVENT_MODIFY_STATE, 0, wide(event_name).as_ptr());
+        // Open-or-create: the first instance may hold the mutex but not have created the event
+        // yet. The event is auto-reset, so it stays set until the watcher waits on it.
+        let event = CreateEventW(std::ptr::null(), 0, 0, wide(event_name).as_ptr());
         if event.is_null() {
-            return Err("the running instance has no show-window event yet".into());
+            return Err("could not open the show-window event".into());
         }
+        let created = GetLastError() != ERROR_ALREADY_EXISTS;
         let ok = SetEvent(event) != 0;
+        if ok && created {
+            std::thread::sleep(hold);
+        }
         CloseHandle(event);
         if ok {
             Ok(())
@@ -166,17 +178,32 @@ mod tests {
                 let _ = tx.send(());
             })
             .unwrap();
-        signal_named(&e).unwrap();
+        signal_named(&e, Duration::ZERO).unwrap();
         rx.recv_timeout(Duration::from_secs(5))
             .expect("first signal");
-        signal_named(&e).unwrap();
+        signal_named(&e, Duration::ZERO).unwrap();
         rx.recv_timeout(Duration::from_secs(5))
             .expect("second signal");
     }
 
     #[test]
-    fn signal_without_a_running_instance_fails() {
-        let (_, e) = names("nobody");
-        assert!(signal_named(&e).is_err());
+    fn signal_sent_before_the_event_exists_is_not_lost() {
+        let (m, e) = names("early");
+        let sender = {
+            let e = e.clone();
+            std::thread::spawn(move || signal_named(&e, Duration::from_secs(3)))
+        };
+        // The "first instance" finishes starting while the sender still holds the event.
+        std::thread::sleep(Duration::from_millis(300));
+        let guard = acquire_named(&m, &e).unwrap();
+        let (tx, rx) = mpsc::channel();
+        guard
+            .watch_show_requests(move || {
+                let _ = tx.send(());
+            })
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("early signal delivered");
+        sender.join().unwrap().unwrap();
     }
 }

@@ -31,6 +31,9 @@ const TOOLTIP_MAX: usize = 127;
 /// Thread message telling the loop to drain the command queue.
 const WM_SHELL_COMMAND: u32 = WM_APP + 1;
 
+/// Longest the UI thread waits for the shell thread to answer [`ShellHandle::set_hotkey`].
+pub const HOTKEY_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 const TRAY_16: &[u8] = include_bytes!("../assets/icons/tray-16.png");
 const TRAY_32: &[u8] = include_bytes!("../assets/icons/tray-32.png");
 
@@ -84,13 +87,22 @@ impl ShellHandle {
     }
 
     /// Replaces the hotkey. On failure the old hotkey stays active.
+    ///
+    /// Waits at most [`HOTKEY_REPLY_TIMEOUT`] for the shell thread, which cannot answer while
+    /// the tray menu is open. On that timeout it returns an error, though the change may still
+    /// be applied once the thread is free.
     // First caller: the Settings view (Task 12).
     #[allow(dead_code)]
     pub fn set_hotkey(&self, hotkey: &str) -> Result<(), String> {
         let (tx, rx) = mpsc::channel();
         self.send(Command::SetHotkey(hotkey.to_string(), tx));
-        rx.recv()
-            .map_err(|_| "the tray thread is not running".to_string())?
+        match rx.recv_timeout(HOTKEY_REPLY_TIMEOUT) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err("shell thread busy".into()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("the tray thread is not running".into())
+            }
+        }
     }
 
     /// Removes the tray icon, unregisters the hotkey and waits for the thread to end.
@@ -274,18 +286,19 @@ fn shell_main(
     let _ = ready.send(Ok((thread_id, error)));
 
     // SAFETY: the standard message loop. Thread messages have no window, so the command
-    // wake-up is handled here rather than dispatched.
+    // wake-up is handled here rather than dispatched. The queue is drained after every
+    // message, not only on the wake-up: the tray menu's modal loop drops thread messages, so a
+    // command queued while the menu was open would otherwise wait for the next wake-up.
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            if msg.hwnd.is_null() && msg.message == WM_SHELL_COMMAND {
-                while let Ok(cmd) = commands.try_recv() {
-                    shell.handle(cmd);
-                }
-                continue;
+            if !(msg.hwnd.is_null() && msg.message == WM_SHELL_COMMAND) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            while let Ok(cmd) = commands.try_recv() {
+                shell.handle(cmd);
+            }
         }
     }
 
