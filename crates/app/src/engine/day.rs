@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use daymark_core::{app_day, build_briefing, day_start_instant, Briefing, BriefingInput, MergedPr};
+use daymark_core::{
+    app_day, build_briefing, day_start_instant, Briefing, BriefingInput, DayStart, MergedPr,
+};
 use daymark_store::StoreError;
 use jiff::{civil::Date, Timestamp};
 
@@ -50,12 +52,24 @@ impl Engine {
     }
 
     /// Builds the briefing for the current app day so far (since the day started). Not stored.
+    ///
+    /// The day is [`Engine::today`], the day Today shows. Its window starts at that day's start
+    /// hour. When the day start was moved later than the current hour, the day began before
+    /// that hour: the window then starts when its morning briefing was built (the tick that
+    /// rolled over to it), or at midnight if there is none.
     pub async fn wrap_up(&self) -> Result<Briefing, StoreError> {
         let now = self.clock.now();
-        let start = self.day_start();
-        let today = app_day(&now, start);
-        let since = day_start_instant(today, start, now.time_zone());
-        self.compose(today, since, now.timestamp()).await
+        let until = now.timestamp();
+        let today = self.today();
+        let tz = now.time_zone();
+        let mut since = day_start_instant(today, self.day_start(), tz);
+        if since > until {
+            since = match self.store.briefing(today)? {
+                Some(morning) if morning.until <= until => morning.until,
+                _ => day_start_instant(today, DayStart::new(0).expect("hour 0 is valid"), tz),
+            };
+        }
+        self.compose(today, since, until).await
     }
 
     /// Cached board snapshot, if any.
@@ -280,5 +294,25 @@ mod tests {
         assert_eq!(completed, ["today"]);
         assert_eq!(b.day, h.engine.today());
         assert!(h.engine.briefing_days().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn wrap_up_after_a_later_day_start_covers_the_day_today_shows() {
+        let h = harness("2026-03-02T05:00:00+03:30[Asia/Tehran]");
+        let d = h.engine.today();
+        h.engine.tick().await.unwrap();
+        h.settings.write().unwrap().day_start_hour = 6;
+        let t = h.engine.add_task("early", h.engine.today()).unwrap();
+        h.clock.advance(10.minutes());
+        h.engine.complete_task(t.id).unwrap();
+        h.clock.advance(20.minutes());
+
+        // 05:30: before the new 06:00 start, but Today shows D.
+        let b = h.engine.wrap_up().await.unwrap();
+        assert_eq!(b.day, d);
+        assert_eq!(b.day, h.engine.today());
+        assert!(b.since <= b.until, "{} > {}", b.since, b.until);
+        let completed: Vec<_> = b.completed.iter().map(|l| l.title.as_str()).collect();
+        assert_eq!(completed, ["early"]);
     }
 }

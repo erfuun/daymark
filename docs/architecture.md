@@ -319,8 +319,10 @@ the first call of an app day. Then:
 
 The merged-PR lookup has a 15 s timeout; on timeout, error or no GitHub client
 the briefing's `merged` is `None`. The board comes from the cache, not a fresh
-fetch. `wrap_up` builds the same briefing for today (window from the day start)
-without storing it.
+fetch. `wrap_up` builds the same briefing for `Engine::today()` (the day Today
+shows) without storing it. Its window runs from that day's start hour to now;
+if the day start was moved past the current hour, it runs instead from when
+that day's morning briefing was built, or from midnight if there is none.
 
 `refresh_board` fetches waiting items, own PRs and one `workflow_runs` call per
 watched repo and workflow, with the three sections running concurrently and
