@@ -1,0 +1,581 @@
+//! The quick capture box (spec §8.2): a small, always-on-top window with one field.
+//!
+//! Enter adds the text to today (or tomorrow) and closes the box, Tab switches between today
+//! and tomorrow, Esc closes it without saving. Clicking elsewhere hides it and keeps the text
+//! for the next open.
+//!
+//! The window is created hidden at startup and shown on each hotkey press or tray Quick add:
+//! pre-created, it appeared about 16 ms after the keypress in the spike; created on demand it
+//! took about 250 ms (`spikes/tray-hotkey/FINDINGS.md` §5). Placement, foreground and hiding
+//! are Win32 calls (`crate::window`), made from a spawned task so GPUI can handle the messages
+//! they send. On GPUI's test platform there is no HWND and those calls are skipped.
+
+use std::time::Instant;
+
+use gpui::{
+    div, prelude::*, px, size, App, Bounds, Context, Entity, EventEmitter, SharedString,
+    Subscription, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+};
+use gpui_component::input::{Escape, IndentInline, Input, InputEvent, InputState, OutdentInline};
+use gpui_component::{h_flex, v_flex, ActiveTheme as _, Root};
+use jiff::ToSpan;
+use windows_sys::Win32::Foundation::HWND;
+
+use super::{apply_theme, UiDeps};
+use crate::window::{hide_popup, hwnd_of, previous_foreground, show_popup};
+
+/// The box's size in logical pixels.
+const WIDTH: f32 = 560.;
+const HEIGHT: f32 = 96.;
+
+const HINT: &str = "Enter adds it. Tab switches between today and tomorrow. Esc closes.";
+
+/// Emitted after the box added a task, so the main window can re-read its lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskAdded;
+
+/// The day a captured task goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Today,
+    Tomorrow,
+}
+
+impl Target {
+    fn label(self) -> &'static str {
+        match self {
+            Target::Today => "Today",
+            Target::Tomorrow => "Tomorrow",
+        }
+    }
+
+    fn toggled(self) -> Target {
+        match self {
+            Target::Today => Target::Tomorrow,
+            Target::Tomorrow => Target::Today,
+        }
+    }
+}
+
+/// Why the box is being hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hide {
+    /// Esc, Alt+F4, or the task was added: give the keyboard back.
+    Done,
+    /// Another window took the focus: keep the text and leave the focus where it went.
+    Away,
+}
+
+/// The box's one field and the day label beside it.
+pub struct CaptureView {
+    deps: UiDeps,
+    input: Entity<InputState>,
+    target: Target,
+    shown: bool,
+    /// The window has been active since it was last shown, so losing activation now means the
+    /// user went to another window.
+    active_since_show: bool,
+    /// An add is on its way to the engine. Enter and Esc wait for it.
+    saving: bool,
+    /// The window that had the keyboard before the box opened.
+    restore: Option<HWND>,
+    error: Option<SharedString>,
+    /// When the box was last shown, until its next render (for the log).
+    shown_at: Option<Instant>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<TaskAdded> for CaptureView {}
+
+impl CaptureView {
+    fn new(deps: UiDeps, window: &mut Window, cx: &mut Context<Self>) -> CaptureView {
+        apply_theme(window, cx);
+        let appearance = window.observe_window_appearance(apply_theme);
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Add a task"));
+        let enter = cx.subscribe_in(&input, window, |this, _, ev, window, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.submit(window, cx);
+            }
+        });
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if !this.shown {
+                return;
+            }
+            if window.is_window_active() {
+                this.active_since_show = true;
+            } else if this.active_since_show {
+                this.hide(Hide::Away, window, cx);
+            }
+        });
+        CaptureView {
+            deps,
+            input,
+            target: Target::Today,
+            shown: false,
+            active_since_show: false,
+            saving: false,
+            restore: None,
+            error: None,
+            shown_at: None,
+            _subscriptions: vec![appearance, enter, activation],
+        }
+    }
+
+    /// Shows the box with the keyboard in its field. If it is already open, it only takes the
+    /// focus back; the text stays.
+    pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let started = Instant::now();
+        let hwnd = hwnd_of(window);
+        let previous = hwnd.and_then(previous_foreground);
+        if !self.shown {
+            self.shown = true;
+            self.active_since_show = window.is_window_active();
+            self.restore = previous;
+        } else if previous.is_some() {
+            self.restore = previous;
+        }
+        self.shown_at = Some(started);
+        self.input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+        let Some(hwnd) = hwnd else {
+            return;
+        };
+        let anchor = self.restore;
+        let handle = window.window_handle();
+        // Outside this update: the Win32 calls send messages that GPUI handles by updating
+        // the app, which stays borrowed until this update returns.
+        cx.spawn(async move |_, cx| {
+            let shown = show_popup(hwnd, WIDTH, HEIGHT, anchor);
+            tracing::info!(
+                "capture shown in {:.1} ms: foreground {}, focused {}, alt tap {}",
+                started.elapsed().as_secs_f64() * 1000.,
+                shown.foreground,
+                shown.focused,
+                shown.used_alt_tap,
+            );
+            let _ = cx.update_window(handle, |_, window, _| window.refresh());
+        })
+        .detach();
+    }
+
+    fn toggle_target(&mut self, cx: &mut Context<Self>) {
+        self.target = self.target.toggled();
+        cx.notify();
+    }
+
+    /// Esc: close without saving.
+    fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // An add on its way lands anyway: let it finish and close the box itself.
+        if self.shown && !self.saving {
+            self.clear(window, cx);
+            self.hide(Hide::Done, window, cx);
+        }
+    }
+
+    /// Enter: add the text to the target day, then close. Blank text does nothing.
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.input.read(cx).value().to_string();
+        if self.saving || title.trim().is_empty() {
+            return;
+        }
+        self.saving = true;
+        self.error = None;
+        let (engine, target) = (self.deps.engine.clone(), self.target);
+        // The engine's today, read inside the call: the day may have moved since the box opened.
+        let added = self.deps.rt.run(async move {
+            let today = engine.today();
+            let day = match target {
+                Target::Today => today,
+                Target::Tomorrow => today.checked_add(1.day()).map_err(|e| e.to_string())?,
+            };
+            engine
+                .add_task(&title, day)
+                .map(drop)
+                .map_err(|e| e.to_string())
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = added.await.unwrap_or_else(|e| Err(e.to_string()));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.saving = false;
+                match result {
+                    Ok(()) => {
+                        cx.emit(TaskAdded);
+                        // Cleared even if the box was hidden meanwhile, so it is never re-added.
+                        this.clear(window, cx);
+                        if this.shown {
+                            this.hide(Hide::Done, window, cx);
+                        }
+                    }
+                    Err(e) => {
+                        // Stay open with the text, so nothing typed is lost.
+                        tracing::warn!("quick capture could not add the task: {e}");
+                        this.error = Some(format!("Not added: {e}").into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Empties the field and goes back to today.
+    fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.target = Target::Today;
+        self.error = None;
+        cx.notify();
+    }
+
+    fn hide(&mut self, how: Hide, window: &mut Window, cx: &mut Context<Self>) {
+        self.shown = false;
+        self.shown_at = None;
+        let restore = self.restore.take().filter(|_| how == Hide::Done);
+        cx.notify();
+        if let Some(hwnd) = hwnd_of(window) {
+            // As in `show`: outside this update.
+            cx.spawn(async move |_, _| hide_popup(hwnd, restore))
+                .detach();
+        }
+    }
+}
+
+impl Render for CaptureView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(at) = self.shown_at.take() {
+            tracing::info!(
+                "capture rendered {:.1} ms after show",
+                at.elapsed().as_secs_f64() * 1000.
+            );
+        }
+        let theme = cx.theme();
+        let (label_fg, label_bg) = match self.target {
+            Target::Tomorrow => (theme.primary_foreground, theme.primary),
+            Target::Today => (theme.muted_foreground, theme.muted),
+        };
+        let (note, note_color) = match &self.error {
+            Some(e) => (e.clone(), theme.danger),
+            None => (HINT.into(), theme.muted_foreground),
+        };
+        v_flex()
+            .id("capture")
+            .size_full()
+            .px_4()
+            .py_3()
+            .gap_2()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            // A single-line field passes on Tab, Shift+Tab and an Escape it has no use for.
+            // Handled here, Tab never reaches Root's focus-next binding.
+            .on_action(cx.listener(|this, _: &IndentInline, _, cx| this.toggle_target(cx)))
+            .on_action(cx.listener(|this, _: &OutdentInline, _, cx| this.toggle_target(cx)))
+            .on_action(cx.listener(|this, _: &Escape, window, cx| this.discard(window, cx)))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.input)))
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .min_w(px(84.))
+                            .flex()
+                            .justify_center()
+                            .rounded_md()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(label_fg)
+                            .bg(label_bg)
+                            .child(self.target.label()),
+                    ),
+            )
+            .child(div().text_xs().text_color(note_color).child(note))
+    }
+}
+
+/// The pre-created capture window and its view.
+#[derive(Clone)]
+pub struct CaptureWindow {
+    handle: WindowHandle<Root>,
+    view: Entity<CaptureView>,
+}
+
+impl CaptureWindow {
+    /// Creates the window hidden, ready for [`CaptureWindow::show`].
+    ///
+    /// A `PopUp` window is `WS_EX_TOOLWINDOW | WS_EX_TOPMOST` with no caption on Windows: always
+    /// on top, and neither in the taskbar nor in Alt+Tab.
+    pub fn open_hidden(deps: UiDeps, cx: &mut App) -> Result<CaptureWindow, String> {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(WIDTH), px(HEIGHT)),
+                cx,
+            ))),
+            titlebar: None,
+            focus: true,
+            show: false,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            ..Default::default()
+        };
+        let mut view = None;
+        let handle = cx
+            .open_window(options, |window, cx| {
+                let v = cx.new(|cx| CaptureView::new(deps, window, cx));
+                view = Some(v.clone());
+                // Alt+F4 hides the box like Esc; the window is never destroyed.
+                let weak = v.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    let _ = weak.update(cx, |v, cx| v.discard(window, cx));
+                    false
+                });
+                cx.new(|cx| Root::new(v, window, cx))
+            })
+            .map_err(|e| e.to_string())?;
+        let view = view.ok_or("the capture view was not built")?;
+        Ok(CaptureWindow { handle, view })
+    }
+
+    /// Shows the box (see [`CaptureView::show`]). Fails only if the window is gone.
+    pub fn show(&self, cx: &mut App) -> Result<(), String> {
+        let view = self.view.clone();
+        self.handle
+            .update(cx, |_, window, cx| {
+                view.update(cx, |v, cx| v.show(window, cx))
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    /// The box's view, which emits [`TaskAdded`].
+    pub fn view(&self) -> Entity<CaptureView> {
+        self.view.clone()
+    }
+}
+
+#[cfg(test)]
+impl CaptureWindow {
+    pub fn window(&self) -> WindowHandle<Root> {
+        self.handle
+    }
+}
+
+#[cfg(test)]
+impl CaptureView {
+    pub fn is_shown(&self) -> bool {
+        self.shown
+    }
+
+    pub fn target_label(&self) -> &'static str {
+        self.target.label()
+    }
+
+    pub fn value(&self, cx: &App) -> String {
+        self.input.read(cx).value().to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use daymark_core::Task;
+    use gpui::{TestAppContext, VisualTestContext};
+    use jiff::ToSpan;
+
+    use super::*;
+    use crate::ui::test_support::{setup, Setup};
+
+    struct Opened {
+        capture: CaptureWindow,
+        /// How many `TaskAdded` events the view emitted.
+        added: Rc<Cell<usize>>,
+        cx: VisualTestContext,
+    }
+
+    impl Opened {
+        fn show(&mut self) {
+            let capture = self.capture.clone();
+            self.cx
+                .cx
+                .update(|cx| capture.show(cx))
+                .expect("window alive");
+            self.cx.run_until_parked();
+        }
+
+        fn shown(&self) -> bool {
+            self.capture.view().read_with(&self.cx, |v, _| v.is_shown())
+        }
+
+        fn label(&self) -> &'static str {
+            self.capture
+                .view()
+                .read_with(&self.cx, |v, _| v.target_label())
+        }
+
+        fn value(&self) -> String {
+            self.capture.view().read_with(&self.cx, |v, cx| v.value(cx))
+        }
+
+        fn type_text(&mut self, text: &str) {
+            self.cx.simulate_input(text);
+        }
+
+        fn press(&mut self, keys: &str) {
+            self.cx.simulate_keystrokes(keys);
+            self.cx.run_until_parked();
+        }
+    }
+
+    fn open_capture(cx: &mut TestAppContext, s: &Setup) -> Opened {
+        let deps = s.deps.clone();
+        let capture = cx
+            .update(|cx| CaptureWindow::open_hidden(deps, cx))
+            .expect("capture window");
+        let added = Rc::new(Cell::new(0));
+        let count = added.clone();
+        cx.update(|cx| {
+            cx.subscribe(&capture.view(), move |_, _: &TaskAdded, _| {
+                count.set(count.get() + 1)
+            })
+            .detach()
+        });
+        let vcx = VisualTestContext::from_window(capture.window().into(), cx);
+        vcx.run_until_parked();
+        Opened {
+            capture,
+            added,
+            cx: vcx,
+        }
+    }
+
+    fn titles(tasks: Vec<Task>) -> Vec<String> {
+        tasks.into_iter().map(|t| t.title).collect()
+    }
+
+    #[gpui::test]
+    async fn enter_adds_to_today_and_closes(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let e = s.deps.engine.clone();
+        let mut w = open_capture(cx, &s);
+        w.show();
+        assert!(w.shown());
+        assert_eq!(w.label(), "Today");
+
+        w.type_text("call bank");
+        w.press("enter");
+
+        assert_eq!(titles(e.tasks_on(e.today()).unwrap()), ["call bank"]);
+        assert!(!w.shown(), "the box hides after adding");
+        assert_eq!(w.added.get(), 1, "the main window is told to reload");
+        assert_eq!(w.value(), "", "the field is cleared");
+    }
+
+    #[gpui::test]
+    async fn tab_toggles_tomorrow(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let e = s.deps.engine.clone();
+        let today = e.today();
+        let tomorrow = today.checked_add(1.day()).unwrap();
+        let mut w = open_capture(cx, &s);
+        w.show();
+
+        w.type_text("plan");
+        w.press("tab");
+        assert_eq!(w.label(), "Tomorrow");
+        // Tab neither inserted anything nor moved focus out of the field.
+        w.type_text(" sprint");
+        assert_eq!(w.value(), "plan sprint");
+
+        w.press("enter");
+        assert_eq!(titles(e.tasks_on(tomorrow).unwrap()), ["plan sprint"]);
+        assert!(e.tasks_on(today).unwrap().is_empty());
+        assert!(!w.shown());
+
+        w.show();
+        assert_eq!(w.label(), "Today");
+        w.press("tab");
+        w.press("tab");
+        assert_eq!(w.label(), "Today");
+        assert!(w.shown());
+    }
+
+    #[gpui::test]
+    async fn esc_discards(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let e = s.deps.engine.clone();
+        let today = e.today();
+        let mut w = open_capture(cx, &s);
+        w.show();
+        assert!(w.shown());
+
+        w.type_text("never mind");
+        w.press("escape");
+
+        assert!(e.tasks_on(today).unwrap().is_empty());
+        assert!(e
+            .tasks_on(today.checked_add(1.day()).unwrap())
+            .unwrap()
+            .is_empty());
+        assert!(!w.shown(), "Esc hides the box");
+        assert_eq!(w.added.get(), 0);
+    }
+
+    #[gpui::test]
+    async fn empty_enter_does_nothing(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let e = s.deps.engine.clone();
+        let mut w = open_capture(cx, &s);
+        w.show();
+
+        w.type_text("   ");
+        w.press("enter");
+
+        assert!(e.tasks_on(e.today()).unwrap().is_empty());
+        assert!(w.shown(), "the box stays open");
+        assert_eq!(w.added.get(), 0);
+    }
+
+    #[gpui::test]
+    async fn reopen_starts_empty_on_today(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let mut w = open_capture(cx, &s);
+        w.show();
+        w.type_text("draft");
+        w.press("tab");
+        assert_eq!(w.label(), "Tomorrow");
+        w.press("escape");
+        assert!(!w.shown());
+
+        w.show();
+        assert!(w.shown());
+        assert_eq!(w.value(), "");
+        assert_eq!(w.label(), "Today");
+        // Typing goes straight into the field again.
+        w.type_text("next");
+        assert_eq!(w.value(), "next");
+    }
+
+    #[gpui::test]
+    async fn clicking_away_hides_and_keeps_the_draft(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let e = s.deps.engine.clone();
+        let mut w = open_capture(cx, &s);
+        w.show();
+        // On Windows the box becomes the active window once shown.
+        w.cx.update(|window, _| window.activate_window());
+        w.cx.run_until_parked();
+        w.type_text("half a thought");
+        w.press("tab");
+
+        w.cx.deactivate_window();
+        assert!(!w.shown(), "losing focus hides the box");
+        assert!(e.tasks_on(e.today()).unwrap().is_empty());
+
+        w.show();
+        assert_eq!(w.value(), "half a thought");
+        assert_eq!(w.label(), "Tomorrow");
+    }
+}

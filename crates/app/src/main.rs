@@ -15,6 +15,7 @@ mod settings_file;
 mod shell;
 mod single_instance;
 mod ui;
+mod window;
 
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
@@ -28,18 +29,14 @@ use gpui::{
     TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
 };
 use gpui_component::{button::Button, v_flex, Root};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IsIconic, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
-};
 
 use crate::engine::Engine;
 use crate::paths::AppPaths;
 use crate::runtime::{wait_or_wake, Rt};
 use crate::settings_file::{load_settings, LoadedSettings};
 use crate::shell::{spawn_shell, ShellEvent, ShellHandle};
-use crate::ui::{MainWindow, Problems, SystemHooks, UiDeps, UiFuture};
+use crate::ui::{CaptureWindow, MainWindow, Problems, SystemHooks, TaskAdded, UiDeps, UiFuture};
+use crate::window::{hide_window, show_window};
 
 const APP_TITLE: &str = "Daymark Desktop";
 /// How often the engine checks for a new app day.
@@ -61,6 +58,8 @@ struct AppState {
     main_window: Option<WindowHandle<Root>>,
     /// The main window's root view, once the window exists.
     main_view: Option<Entity<MainWindow>>,
+    /// The quick capture box, created hidden at startup.
+    capture: Option<CaptureWindow>,
     /// Wakes the board poll loop early (after a settings save).
     wake_board: Arc<tokio::sync::Notify>,
 }
@@ -162,6 +161,7 @@ fn main() {
                 shell: Some(shell),
                 main_window: None,
                 main_view: None,
+                capture: None,
                 wake_board: Arc::new(tokio::sync::Notify::new()),
             });
             if start_hidden {
@@ -169,6 +169,9 @@ fn main() {
             } else {
                 show_main(cx);
             }
+            // Pre-created so it appears within the 150 ms budget (FINDINGS §5). After the main
+            // window, so that window is not held back by it.
+            open_capture(cx);
             listen_to_shell(cx, rx);
             start_engine(cx);
         });
@@ -183,8 +186,7 @@ fn listen_to_shell(cx: &mut App, rx: async_channel::Receiver<ShellEvent>) {
             tracing::info!("shell event: {event:?}");
             cx.update(|cx| match event {
                 ShellEvent::TrayOpen => show_main(cx),
-                // The quick-capture window does not exist yet; the event is only logged.
-                ShellEvent::HotkeyCapture | ShellEvent::TrayQuickAdd => {}
+                ShellEvent::HotkeyCapture | ShellEvent::TrayQuickAdd => show_capture(cx),
                 ShellEvent::TrayQuit => quit(cx),
             });
         }
@@ -318,44 +320,53 @@ fn start_engine(cx: &mut App) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Quick capture.
+
+/// Creates the capture box hidden. A task added from it reloads the main window's lists, even
+/// while that window is hidden (after a login start it may not exist yet; it then loads fresh).
+fn open_capture(cx: &mut App) -> Option<CaptureWindow> {
+    let deps = ui_deps(cx);
+    match CaptureWindow::open_hidden(deps, cx) {
+        Ok(capture) => {
+            cx.subscribe(&capture.view(), |_, _: &TaskAdded, cx| {
+                if let Some(view) = cx.global::<AppState>().main_view.clone() {
+                    view.update(cx, |v, cx| v.reload_tasks(cx));
+                }
+            })
+            .detach();
+            cx.global_mut::<AppState>().capture = Some(capture.clone());
+            Some(capture)
+        }
+        Err(e) => {
+            tracing::error!("could not create the capture window: {e}");
+            None
+        }
+    }
+}
+
+/// Shows the capture box, creating it again if it was never created or is gone.
+fn show_capture(cx: &mut App) {
+    if let Some(capture) = cx.global::<AppState>().capture.clone() {
+        match capture.show(cx) {
+            Ok(()) => return,
+            Err(e) => tracing::warn!("capture window gone ({e}); creating it again"),
+        }
+    }
+    if let Some(capture) = open_capture(cx) {
+        if let Err(e) = capture.show(cx) {
+            tracing::error!("could not show the capture window: {e}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Main window and close-to-tray. GPUI cannot hide a window on Windows, so hide and show go
-// through Win32 `ShowWindow` on the window's HWND (FINDINGS §4).
-
-fn hwnd_of(window: &Window) -> Option<HWND> {
-    // UFCS: `Window` also has an inherent `window_handle()` returning `AnyWindowHandle`.
-    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
-        RawWindowHandle::Win32(h) => Some(h.hwnd.get() as HWND),
-        _ => None,
-    }
-}
-
-fn hide_window(window: &Window) {
-    if let Some(hwnd) = hwnd_of(window) {
-        // SAFETY: the HWND belongs to a live GPUI window on this thread.
-        unsafe { ShowWindow(hwnd, SW_HIDE) };
-    }
-}
+// through Win32 `ShowWindow` on the window's HWND (`window.rs`, FINDINGS §4).
 
 /// Shows the main window, opening it if it does not exist.
 fn show_main(cx: &mut App) {
     if let Some(handle) = cx.global::<AppState>().main_window {
-        let shown = handle.update(cx, |_, window, _| {
-            if let Some(hwnd) = hwnd_of(window) {
-                // SAFETY: as in `hide_window`. A minimized window needs SW_RESTORE to come back.
-                unsafe {
-                    ShowWindow(
-                        hwnd,
-                        if IsIconic(hwnd) != 0 {
-                            SW_RESTORE
-                        } else {
-                            SW_SHOW
-                        },
-                    )
-                };
-            }
-            window.activate_window();
-            window.refresh();
-        });
+        let shown = handle.update(cx, |_, window, _| show_window(window));
         if shown.is_ok() {
             return;
         }

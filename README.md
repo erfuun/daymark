@@ -38,12 +38,28 @@ To be written. Daymark reuses the GitHub CLI login (`gh auth login`).
   poll interval or watched repo refreshes the board straight away, unless
   GitHub has asked Daymark to wait.
 
+### Quick capture
+
+Press `Ctrl+Alt+Space` anywhere, or pick **Quick add** in the tray menu. A
+small box opens on top of everything, ready for typing.
+
+- **Enter** adds the task to today and closes the box. The keyboard goes back
+  to the app you were in.
+- **Tab** switches between **Today** and **Tomorrow**; the label beside the
+  field shows which.
+- **Esc** closes the box without adding anything.
+- Clicking somewhere else hides the box and keeps what you typed for next
+  time.
+
+To change the hotkey, open Settings, type a new combo in **Quick-capture hotkey** (for
+example `Ctrl+Alt+Shift+F12`) and save. It works at once.
+
 ## Hotkeys
 
 Default quick capture: `Ctrl+Alt+Space`. If another program already owns that
 combo, Daymark runs without a hotkey and says so in Settings and the tray
 tooltip. Pick another one in Settings (for example `Ctrl+Alt+Shift+F12`); it
-works at once.
+works at once. Tray, Quick add opens the box either way.
 
 ## Where data lives
 

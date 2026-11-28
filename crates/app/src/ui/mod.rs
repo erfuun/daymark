@@ -1,8 +1,10 @@
-//! The main window's views: the sidebar, Today (with Done today), Upcoming and Settings.
+//! The main window's views (the sidebar, Today with Done today, Upcoming and Settings) and the
+//! quick capture box.
 //!
 //! Views never touch the engine on the UI thread. Every read and write goes through
 //! [`Rt::run`]; the views re-read their data after each change and after each day tick.
 
+mod capture;
 mod main_window;
 mod settings_view;
 mod task_row;
@@ -23,6 +25,7 @@ use gpui_component::theme::Theme;
 use crate::engine::Engine;
 use crate::runtime::Rt;
 
+pub use capture::{CaptureWindow, TaskAdded};
 // `Section` is for callers outside `ui` (the tray and the board, Tasks 14-15).
 #[allow(unused_imports)]
 pub use main_window::{MainWindow, Section};

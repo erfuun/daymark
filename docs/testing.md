@@ -92,6 +92,15 @@ gpui-component's `Root`, as in the app.
   again; a hotkey that failed at startup is asked for again on save, unchanged;
   a new poll interval wakes the board loop and a new day start does not; the
   watched-repos line format round-trips.
+- `capture`: the quick capture box, built through the real
+  `CaptureWindow::open_hidden` (on the test platform there is no HWND, so the
+  Win32 placement and foreground calls are skipped) and driven with real key
+  events: typing and Enter adds to today, hides the box and emits `TaskAdded`;
+  Tab shows "Tomorrow", leaves the focus in the field (typing after it still
+  lands there) and Enter adds to tomorrow; Tab twice is back to "Today"; Esc
+  adds nothing and hides; Enter on blank text adds nothing and the box stays;
+  after Tab and Esc, the next open is empty and on "Today"; losing activation
+  hides the box and keeps the text and day for the next open.
 - `runtime`: `wait_or_wake` sleeps the full wait, or ends early (and at once
   for a notification sent before it starts).
 
@@ -118,9 +127,10 @@ example `Ctrl+Alt+Shift+F12`, and save.
    same.
 3. Launch a second copy. The first window comes to the front and the second
    process exits.
-4. With the window hidden, press the hotkey. The log has a line
-   `shell event: HotkeyCapture` (the capture window comes later). Tray, Quick
-   add logs `shell event: TrayQuickAdd`.
+4. With the window hidden, press the hotkey: the quick capture box opens
+   (see the quick capture checklist below) and the log has
+   `shell event: HotkeyCapture`. Tray, Quick add opens the same box and logs
+   `shell event: TrayQuickAdd`.
 5. Tray, Quit. The process exits and the tray icon disappears without a
    mouse-over.
 6. (release build) The value `Daymark Desktop` appears under
@@ -188,6 +198,41 @@ test tasks afterwards (Drop them).
 13. Log out of `gh` (`gh auth logout`) and launch: Board and Settings show
     "GitHub is not connected". Log back in afterwards.
 
+### Quick capture checklist
+
+Run `cargo run -p daymark-app`. Each item works from the hotkey and from tray,
+Quick add; check both. `Ctrl+Alt+Space` is taken on the development machine,
+so either set another combo in Settings first (for example
+`Ctrl+Alt+Shift+F12`) or use tray, Quick add. These add tasks to the real
+data folder, so Drop the test tasks afterwards.
+
+1. Focus another app (Notepad, say) and press the hotkey. The box appears
+   within about 150 ms, centred on the monitor of the app you were in (from
+   the tray: the monitor under the cursor), on top of every window, with a
+   blinking caret. Type without clicking: the text goes into the box. The log
+   has `capture shown in N ms: foreground true, focused true, alt tap false`.
+2. Press Enter. The box disappears and the keyboard is back in Notepad: keep
+   typing there without clicking. The task is in Today. If the main window is
+   open (or hidden in the tray) it shows the task without a restart.
+3. Open the box, type, press Tab: the label beside the field says "Tomorrow"
+   and the text is unchanged. Enter: the task is in Upcoming under Tomorrow.
+   Tab twice goes back to "Today".
+4. Open the box, type, press Esc. Nothing is added and the keyboard is back in
+   the previous app. Open it again: the field is empty and the label says
+   "Today".
+5. Enter in an empty box (or one holding only spaces) does nothing; the box
+   stays open.
+6. Open the box, type, then click another window. The box hides and the
+   keyboard stays where you clicked. Open it again: the text is still there.
+7. While the box is open it has no taskbar button and is not in Alt+Tab.
+8. Alt+F4 in the box hides it like Esc; Daymark keeps running and the hotkey
+   opens the box again.
+9. With two monitors, open the box from an app on each: it is centred on that
+   app's monitor. With monitors at different scaling, it has the same size on
+   both, measured in logical pixels.
+10. Press the hotkey while the box is open but another window has the focus:
+    the box takes the focus back and keeps its text.
+
 ### Icons
 
 - The tray icon is readable at 100 % and 150 % scaling on both the light and
@@ -196,8 +241,8 @@ test tasks afterwards (Drop them).
   wave are distinct and there is no grey halo or speckle around them. At
   200 % and above it shows the full mark.
 - `daymark.exe` shows the icon in Explorer.
-- The main window (and, once it exists, the capture window) shows the icon
-  in the taskbar and the title bar.
+- The main window shows the icon in the taskbar and the title bar. The quick
+  capture box has neither: it has no title bar and no taskbar button.
 
 Icons are generated, not drawn, from two user-supplied sources that are never
 edited. `cargo xtask icons` reads `assets/brand/daymark-mark.webp` (the full

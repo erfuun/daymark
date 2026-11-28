@@ -79,6 +79,51 @@ Pre-create it hidden at startup (about 260 ms, paid once) as a
 Pre-created, it was visible about 16 ms after the keypress at most; creating it
 on demand took about 250 to 265 ms, which misses the 150 ms budget.
 
+What the app does (`ui/capture.rs`, `window.rs`):
+
+- `CaptureWindow::open_hidden` runs at startup. On Windows a `PopUp` window is
+  `WS_EX_TOOLWINDOW | WS_EX_TOPMOST` with no caption: always on top, with no
+  taskbar button and no Alt+Tab entry. `on_window_should_close` (Alt+F4)
+  hides the box like Esc and returns `false`, so the window is never
+  destroyed. If it is gone anyway, the next show creates it again.
+- The hotkey (`ShellEvent::HotkeyCapture`) and tray Quick add
+  (`ShellEvent::TrayQuickAdd`) both call `CaptureWindow::show`. Showing an open
+  box only takes the focus back; the text stays.
+- **Placement and foreground are Win32, not GPUI.** The first
+  `activate_window()` on a window created hidden applies the placement stored
+  at creation, which centres it on the primary monitor. So `show_popup` does
+  it itself: it moves the hidden window to the work area of the monitor
+  holding the previous foreground window (from the tray, the cursor's
+  monitor), sized for that monitor's DPI, shows it topmost, then calls
+  `SetForegroundWindow` and `SetFocus`. Windows lets a process take the
+  foreground when it received the last input event. The hotkey (received by
+  this process' shell thread) and a click in the tray menu both count, so
+  this works from the GPUI thread. Only if it is refused does it fall back to
+  GPUI's own trick: a synthetic Alt tap through `SendInput`, then ask again.
+  No `AttachThreadInput`.
+- **The Win32 calls run in a spawned task, outside any GPUI update.** They
+  send size, DPI and activation messages synchronously, and GPUI handles
+  those by updating the app, which is borrowed during an update (a resize
+  there would be dropped with an error).
+- **Focus goes back.** On show the box records the foreground window, unless
+  it is invisible (after tray, Quick add it is the tray's hidden window), the
+  box itself, or the taskbar or tray overflow. Enter and Esc hide the box and,
+  if that window still exists, is visible and Windows did not already
+  activate it, call `SetForegroundWindow` on it.
+- **Clicking elsewhere hides the box** and keeps its text and day for the next
+  open; the focus stays where the user clicked. Without this, a topmost box
+  would stay on screen. It only counts a deactivation after the box has been
+  active since it was shown.
+- Enter adds through `Rt::run`, with `today()` (or `today() + 1` for Tomorrow)
+  read inside the engine call. The box hides once the add succeeded; on an
+  error it stays open with the text and shows the reason. It then emits
+  `TaskAdded`, and `main.rs` reloads the main window's lists, hidden or not.
+- Measured on the development machine (debug build, 150 % scaling, hotkey
+  `Ctrl+Alt+Shift+F12` sent with `SendInput`): foreground 7.5 to 9 ms after
+  the keypress (about 20 to 29 ms on the first show), the log reporting
+  `foreground true, focused true, alt tap false` every time, and the keyboard
+  back in the previous window after Esc.
+
 ### Hotkey registration can fail
 
 On the spike machine, registering `Ctrl+Alt+Space` failed with
@@ -213,8 +258,9 @@ until their views exist; Board also shows the GitHub error, if any.
   `Err(TaskFailed)` or engine error is logged and shown as a line above the
   list; the app carries on.
 - **Re-reads.** The lists re-read after each change, after each day tick (the
-  tick loop in `main.rs` calls `MainWindow::reload_tasks`) and after a
-  Settings save (the day start can move today).
+  tick loop in `main.rs` calls `MainWindow::reload_tasks`), after a Settings
+  save (the day start can move today) and after a quick capture add
+  (`TaskAdded`, even while the window is hidden).
 - **Which day is today.** `Engine::today()` is
   `max(app_day(now, day_start), last_rollover_day)`. Moving the day start
   later can put `app_day` back a day, but the store already rolled over to the
