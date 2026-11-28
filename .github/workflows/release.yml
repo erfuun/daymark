@@ -30,6 +30,8 @@ jobs:
           if (-not $match) { throw "no version found in Cargo.toml" }
           $workspace = $match.Matches[0].Groups[1].Value
           if ($version -ne $workspace) { throw "tag $env:TAG does not match workspace version $workspace" }
+      - name: Test
+        run: cargo test --workspace --all-features --locked
       - name: Build
         run: cargo build --release --locked -p daymark-app
       - name: Package
@@ -40,12 +42,17 @@ jobs:
           New-Item -ItemType Directory $dir | Out-Null
           Copy-Item target/release/daymark.exe, README.md, LICENSE $dir
           Compress-Archive -Path "$dir/*" -DestinationPath "$dir.zip"
+          # sha256sum format (lowercase hex, two spaces, file name, LF), so
+          # `sha256sum -c` and `Get-FileHash` can both check it.
+          $hash = (Get-FileHash -Algorithm SHA256 "$dir.zip").Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$PWD/$dir.zip.sha256", "$hash  $dir.zip`n", [System.Text.Encoding]::ASCII)
       - name: Create the GitHub release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $version = $env:TAG.TrimStart("v")
-          gh release create $env:TAG "Daymark-Desktop-$version-windows-x64.zip" `
+          $zip = "Daymark-Desktop-$version-windows-x64.zip"
+          gh release create $env:TAG $zip "$zip.sha256" `
             --title "Daymark Desktop $env:TAG" `
             --generate-notes

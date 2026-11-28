@@ -22,6 +22,9 @@ pub enum EngineError {
     /// The task was invalid.
     #[error(transparent)]
     Task(#[from] TaskError),
+    /// A task cannot be moved to a day before today: no view shows past days.
+    #[error("Not moved: {0} is in the past")]
+    PastDay(Date),
 }
 
 /// Orchestrates the store, the GitHub source and the clock for the UI.
@@ -94,43 +97,59 @@ impl Engine {
         Ok(task)
     }
 
-    fn task(&self, id: TaskId) -> Result<Task, EngineError> {
-        Ok(self
-            .store
-            .get_task(id)?
-            .ok_or_else(|| StoreError::Db(format!("task {} not found", id.0)))?)
-    }
-
-    fn change(&self, id: TaskId, f: impl FnOnce(&mut Task)) -> Result<(), EngineError> {
-        let mut task = self.task(id)?;
-        f(&mut task);
-        self.store.update_task(&task)?;
+    /// Reads, changes and writes a task in one store transaction, so `f` sees the row as
+    /// committed now: a rollover that ran since the caller's last read is kept, never undone by
+    /// a stale copy.
+    fn change(
+        &self,
+        id: TaskId,
+        f: impl FnOnce(&mut Task) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        self.store.update_task_with(id, f)?;
         Ok(())
     }
 
     /// Marks a task done now.
     pub fn complete_task(&self, id: TaskId) -> Result<(), EngineError> {
         let now = self.clock.now().timestamp();
-        self.change(id, |t| t.complete(now))
+        self.change(id, |t| {
+            t.complete(now);
+            Ok(())
+        })
     }
 
     /// Reopens a done or dropped task.
     pub fn reopen_task(&self, id: TaskId) -> Result<(), EngineError> {
-        self.change(id, Task::reopen)
+        self.change(id, |t| {
+            t.reopen();
+            Ok(())
+        })
     }
 
     /// Marks a task dropped.
     pub fn drop_task(&self, id: TaskId) -> Result<(), EngineError> {
-        self.change(id, Task::drop_task)
+        self.change(id, |t| {
+            t.drop_task();
+            Ok(())
+        })
     }
 
-    /// Moves a task to `position` on `day`.
+    /// Moves a task to `position` on `day`. A day before [`Engine::today`] is refused, as the
+    /// Tasks view refuses it: no view shows past days, and a drag from a list loaded before
+    /// rollover may still name yesterday.
     pub fn move_task(&self, id: TaskId, day: Date, position: u32) -> Result<(), EngineError> {
+        if day < self.today() {
+            return Err(EngineError::PastDay(day));
+        }
         self.store.move_task(id, day, position)?;
         Ok(())
     }
 
     /// Edits title, notes and link. The title is normalized and validated as in `Task::new`.
+    ///
+    /// The views edit one part at a time ([`Engine::rename_task`], [`Engine::set_details`]);
+    /// this one-call form is kept for the engine API and its tests.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn edit_task(
         &self,
         id: TaskId,
@@ -138,20 +157,21 @@ impl Engine {
         notes: Option<String>,
         link: Option<String>,
     ) -> Result<(), EngineError> {
-        let mut task = self.task(id)?;
-        // Reuse Task::new for normalization and validation.
-        task.title = Task::new(title, task.day, task.position, task.created_at)?.title;
-        task.notes = notes;
-        task.link = link;
-        self.store.update_task(&task)?;
-        Ok(())
+        self.change(id, |t| {
+            t.title = normalized_title(title, t)?;
+            t.notes = notes;
+            t.link = link;
+            Ok(())
+        })
     }
 
     /// Renames a task, keeping its notes and link as stored now. The title is normalized and
     /// validated as in `Task::new`.
     pub fn rename_task(&self, id: TaskId, title: &str) -> Result<(), EngineError> {
-        let task = self.task(id)?;
-        self.edit_task(id, title, task.notes, task.link)
+        self.change(id, |t| {
+            t.title = normalized_title(title, t)?;
+            Ok(())
+        })
     }
 
     /// Sets a task's notes and link, keeping its title as stored now.
@@ -164,6 +184,7 @@ impl Engine {
         self.change(id, |t| {
             t.notes = notes;
             t.link = link;
+            Ok(())
         })
     }
 
@@ -193,6 +214,11 @@ impl Engine {
             .expect("date within range");
         self.store.tasks_between(from, Date::MAX)
     }
+}
+
+/// `title` normalized and validated as `Task::new` does it, for an existing task `t`.
+fn normalized_title(title: &str, t: &Task) -> Result<String, TaskError> {
+    Ok(Task::new(title, t.day, t.position, t.created_at)?.title)
 }
 
 #[cfg(test)]
@@ -419,6 +445,26 @@ mod tests {
             .map(|t| t.title)
             .collect();
         assert_eq!(later, ["near", "far"]);
+    }
+
+    #[tokio::test]
+    async fn move_task_refuses_a_past_day() {
+        let h = harness(DAY1);
+        h.engine.tick().await.unwrap();
+        let today = h.engine.today();
+        let yesterday = today.checked_sub(1.day()).unwrap();
+        let t = h.engine.add_task("x", today).unwrap();
+        // A drop from a snapshot taken before rollover still names the old day.
+        let err = h.engine.move_task(t.id, yesterday, 0).unwrap_err();
+        assert!(matches!(err, EngineError::PastDay(d) if d == yesterday));
+        assert_eq!(
+            err.to_string(),
+            format!("Not moved: {yesterday} is in the past")
+        );
+        assert!(h.engine.tasks_on(yesterday).unwrap().is_empty());
+        assert_eq!(h.engine.tasks_on(today).unwrap().len(), 1);
+        // Today itself is fine.
+        h.engine.move_task(t.id, today, 0).unwrap();
     }
 
     #[tokio::test]

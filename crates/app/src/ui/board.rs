@@ -212,17 +212,17 @@ fn counts(snapshot: &BoardSnapshot) -> Counts {
 }
 
 /// The tray tooltip for the board on screen. `connected` is false while the setup screen shows
-/// instead of the board: no section is shown then, so both counts are 0.
+/// instead of the board: the counts are unknown then, so the tooltip says so instead of
+/// showing 0.
 pub fn tray_tooltip(connected: bool, snapshot: Option<&BoardSnapshot>) -> String {
-    let Counts { waiting, failing } = match (connected, snapshot) {
-        (true, None) => return "Daymark".to_string(),
-        (false, _) => Counts {
-            waiting: 0,
-            failing: 0,
-        },
-        (true, Some(snapshot)) => counts(snapshot),
-    };
-    format!("Daymark — {waiting} waiting · {failing} failing")
+    match (connected, snapshot) {
+        (false, _) => "Daymark — GitHub not connected".to_string(),
+        (true, None) => "Daymark".to_string(),
+        (true, Some(snapshot)) => {
+            let Counts { waiting, failing } = counts(snapshot);
+            format!("Daymark — {waiting} waiting · {failing} failing")
+        }
+    }
 }
 
 /// The number on the sidebar's Board entry: items waiting on the user, when there are any and
@@ -1531,12 +1531,12 @@ mod tests {
 
         // No board yet.
         assert_eq!(tray_tooltip(true, None), "Daymark");
-        // GitHub not connected: the setup screen shows, no section does, so nothing counts.
+        // GitHub not connected: the counts are unknown, not 0, and a cached board is not shown.
         assert_eq!(
             tray_tooltip(false, Some(&full)),
-            "Daymark — 0 waiting · 0 failing"
+            "Daymark — GitHub not connected"
         );
-        assert_eq!(tray_tooltip(false, None), "Daymark — 0 waiting · 0 failing");
+        assert_eq!(tray_tooltip(false, None), "Daymark — GitHub not connected");
         assert_eq!(board_badge(false, Some(&full)), None);
     }
 }

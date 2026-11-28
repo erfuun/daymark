@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use daymark_core::{Task, TaskId, TaskStatus};
-use daymark_store::{RolloverOutcome, Store};
+use daymark_store::{RolloverOutcome, Store, StoreError};
 use jiff::civil::{date, Date};
 use jiff::Timestamp;
 use proptest::prelude::*;
@@ -66,6 +66,72 @@ fn update_changing_day_moves_index() {
 fn update_missing_task_errors() {
     let (_d, s) = store();
     assert!(s.update_task(&task("a", date(2026, 11, 27), 0)).is_err());
+}
+
+#[test]
+fn update_task_with_sees_the_fresh_row() {
+    let (_d, s) = store();
+    let (d27, d28) = (date(2026, 11, 27), date(2026, 11, 28));
+    let stale = task("a", d27, 0);
+    s.insert_task(&stale).unwrap();
+    // Rollover commits after a caller read the row, as the day tick can.
+    s.apply_rollover(d28).unwrap();
+    let updated = s
+        .update_task_with(stale.id, |t| {
+            assert_eq!((t.day, t.position, t.carried_over), (d28, 0, 1));
+            t.title = "renamed".into();
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    assert_eq!((updated.day, updated.carried_over), (d28, 1));
+    assert!(
+        s.tasks_on(d27).unwrap().is_empty(),
+        "nothing re-inserted on D-1"
+    );
+    assert_eq!(s.tasks_on(d28).unwrap(), vec![updated.clone()]);
+    assert_eq!(s.get_task(stale.id).unwrap(), Some(updated));
+}
+
+#[test]
+fn update_task_with_writes_nothing_when_the_closure_fails() {
+    let (_d, s) = store();
+    let t = task("a", date(2026, 11, 27), 0);
+    s.insert_task(&t).unwrap();
+    let err = s
+        .update_task_with(t.id, |row| {
+            row.title = "half done".into();
+            Err(StoreError::Db("refused".into()))
+        })
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Db(m) if m == "refused"));
+    assert_eq!(s.get_task(t.id).unwrap(), Some(t));
+}
+
+#[test]
+fn update_task_with_missing_task_errors() {
+    let (_d, s) = store();
+    let mut called = false;
+    let got = s.update_task_with(TaskId::new(), |_| {
+        called = true;
+        Ok::<_, StoreError>(())
+    });
+    assert!(got.is_err());
+    assert!(!called);
+}
+
+#[test]
+fn update_task_with_keeps_the_index_when_the_day_changes() {
+    let (_d, s) = store();
+    let (d27, d28) = (date(2026, 11, 27), date(2026, 11, 28));
+    let t = task("a", d27, 0);
+    s.insert_task(&t).unwrap();
+    s.update_task_with(t.id, |row| {
+        row.day = d28;
+        Ok::<_, StoreError>(())
+    })
+    .unwrap();
+    assert!(s.tasks_on(d27).unwrap().is_empty());
+    assert_eq!(titles(&s.tasks_on(d28).unwrap()), ["a"]);
 }
 
 #[test]

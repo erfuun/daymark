@@ -180,6 +180,37 @@ impl Store {
         Ok(())
     }
 
+    /// Changes a stored task in one write transaction: reads the current row, hands it to `f`,
+    /// then writes the result back with its index entry, as [`Store::update_task`] does.
+    ///
+    /// `f` always sees the row as committed now, so a change made between a caller's earlier
+    /// read and this call (the day tick's rollover, say) is kept rather than overwritten by a
+    /// stale copy. If `f` fails, nothing is written and its error is returned. A missing task
+    /// is an error and `f` is not called; so is changing the id. A new `day` or `position` is
+    /// indexed but does not shift other tasks: use [`Store::move_task`] to move one. Returns
+    /// the task as written.
+    pub fn update_task_with<E: From<StoreError>>(
+        &self,
+        id: TaskId,
+        f: impl FnOnce(&mut Task) -> Result<(), E>,
+    ) -> Result<Task, E> {
+        let tx = self.db().begin_write().map_err(StoreError::from)?;
+        let task = {
+            let mut tasks = tx.open_table(TASKS).map_err(StoreError::from)?;
+            let mut index = tx.open_table(TASKS_BY_DAY).map_err(StoreError::from)?;
+            let mut task = load(&tasks, id.0.as_bytes())?.ok_or_else(|| not_found(id))?;
+            // Dropping `tx` without a commit aborts it.
+            f(&mut task)?;
+            if task.id != id {
+                return Err(StoreError::Db(format!("task {} may not change its id", id.0)).into());
+            }
+            put(&mut tasks, &mut index, &task, true)?;
+            task
+        };
+        tx.commit().map_err(StoreError::from)?;
+        Ok(task)
+    }
+
     /// The task with this id, if any.
     pub fn get_task(&self, id: TaskId) -> Result<Option<Task>, StoreError> {
         let rx = self.db().begin_read()?;

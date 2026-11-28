@@ -200,14 +200,22 @@ the main window. Problems found on the way (the settings file not used, the
 hotkey not registered, the log file not opened, and later GitHub not
 connected) go into a shared `Problems` entity that the main window shows. A failure to find the folders, open the store (for example
 `Locked` or `NewerSchema`) or create the tray shows a small error window and
-exits. Once the UI is up, a GPUI task builds `GitHubClient` on the runtime's
-blocking pool (giving up after 20 s); on failure the `GhError` is kept for
+exits. For the store, `db_open_message` says what to do: for a damaged file
+(`Corrupt`, `Codec`, `Db`), quit, move or rename the named file aside (or
+restore a `daymark.redb.bak-vN` found next to it) and start again; for
+`NewerSchema`, keep the file and install the newer build; for `Locked`, quit
+the other Daymark. Once the UI is up, a GPUI task first runs `Engine::roll_over` (the
+rollover part of the tick, which needs no GitHub) and reloads the task lists,
+so Today shows yesterday's open tasks at once. It then builds `GitHubClient`
+on the runtime's blocking pool (giving up after 20 s); on failure the `GhError` is kept for
 the setup screen and the app runs without GitHub. Only then do the timers start: `Engine::tick` at once
 and every 60 s, and the board refresh (`BoardModel::refresh`, which calls
 `refresh_board`) at once and then again after `next_refresh_in(&snapshot)`.
 While GitHub is not connected the board loop waits for "Try again" instead.
 Starting the tick after discovery means a
-briefing built at startup can include merged PRs.
+briefing built at startup can include merged PRs; rollover having already
+run does not hold it back, since the briefing trigger looks at the
+`last_briefing_at` marker, not at what rollover moved.
 
 In release builds, startup also calls `set_autostart(settings.autostart)`,
 unless `settings.toml` could not be used: the defaults then in effect say
@@ -328,9 +336,11 @@ tray; `MainWindow::new` installs that close handler.
 - **Rows** (`task_row.rs`) are rebuilt every frame and hold no state. The
   rename, notes and link editors live in `TasksView`, keyed by task id.
   Renaming calls `Engine::rename_task` and saving notes and link calls
-  `Engine::set_details`; each reads the stored task inside the change and
-  writes only its own fields, so an edit never brings back a value from an
-  old snapshot. Only `http` and `https` links are handed to the shell.
+  `Engine::set_details`; each changes the stored task through
+  `Store::update_task_with`, which reads and writes it in one write
+  transaction and sets only its own fields, so an edit never brings back a
+  value from an old snapshot, even when the day tick's rollover commits
+  between the view's read and the save. Only `http` and `https` links are handed to the shell.
 - **Reorder** uses GPUI's own drag and drop (`on_drag`, `drag_over`,
   `on_drop`). Dropping a row on another row calls
   `move_task(id, target.day, target.position)` with the target's store
@@ -402,7 +412,8 @@ tray; `MainWindow::new` installs that close handler.
     snapshot, so they always match the board on screen. N counts Waiting on
     you and M counts own PRs with failing CI. A failed section counts 0.
     While GitHub is not connected, the setup screen shows no section, so the
-    tooltip counts 0 and 0 and there is no badge.
+    counts are unknown: the tooltip reads `Daymark — GitHub not connected`
+    and there is no badge.
 - **GitHub setup** (`gh_setup.rs`). While `Problems::github` (a `GhError`)
   is set, Board shows the setup screen instead of the board.
   - **What it says.** For `GhMissing`: "Install GitHub CLI: winget install
@@ -489,6 +500,13 @@ tray; `MainWindow::new` installs that close handler.
 - Settings: `%APPDATA%\Daymark\settings.toml`
 - Logs: `%LOCALAPPDATA%\Daymark\logs\`
 
+`AppPaths::from_env` picks these. When `DAYMARK_DATA_DIR` is set and not
+empty, all three move under that one folder (`<dir>\daymark.redb`,
+`<dir>\settings.toml`, `<dir>\logs\`) for manual testing; the mapping is a
+pure function (`AppPaths::resolve`) tested without touching the real
+environment. The single-instance lock and the Run entry are per user either
+way.
+
 ## Decisions
 
 See `docs/decisions/` for the ADRs.
@@ -507,7 +525,14 @@ new version. A newer-than-supported file is refused untouched
 
 Every task write updates the `tasks` row and its `tasks_by_day` entry in one
 transaction. `move_task` renumbers both affected days so positions stay
-contiguous. `apply_rollover(today)` runs in a single write transaction: it
+contiguous. `update_task_with(id, f)` is the read-modify-write form: it loads
+the row, runs `f` on it and writes it back with its index entry inside one
+write transaction, so `f` always sees the committed row (rollover cannot slip
+in between); if `f` fails nothing is written. The engine's complete, reopen,
+drop, edit, rename and set-details operations all go through it.
+`Engine::move_task` refuses a day before `Engine::today()`
+(`EngineError::PastDay`), so a drop from a list loaded before rollover cannot
+put a task on yesterday. `apply_rollover(today)` runs in a single write transaction: it
 reads `last_rollover_day` from `meta`, returns `AlreadyDone` if that is
 `>= today` (also covers a clock that moved backwards), otherwise carries open
 tasks from earlier days onto `today` (via `daymark_core::rollover`) and records
@@ -519,10 +544,12 @@ tasks from earlier days onto `today` (via `daymark_core::rollover`) and records
 code and takes its store, GitHub source, clock and settings as arguments, so it
 is tested headless with a temp store, `FakeClock` and `FakeGitHub`.
 
-`Engine::tick` is what the app's timer calls (at startup, on wake and about
-once a minute). It holds a mutex for its whole body, so overlapping ticks run
-one at a time. Each tick runs `apply_rollover(today)`, which is a no-op after
-the first call of an app day. Then:
+`Engine::tick` is what the app's timer calls (once GitHub discovery has
+answered at startup, then every 60 s; there is no wake hook, so after sleep
+the next 60 s tick catches up). It holds a mutex for its whole body, so
+overlapping ticks run one at a time. Each tick runs `apply_rollover(today)`,
+which is a no-op after the first call of an app day. `Engine::roll_over` runs
+just that step under the same mutex; startup calls it before discovery. Then:
 
 - No `last_briefing_at` marker yet (very first run): record it, return `None`.
 - Marker on an earlier app day than today and no briefing stored for today:

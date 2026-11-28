@@ -15,9 +15,11 @@ pub struct RepoRef {
 }
 
 impl RepoRef {
-    /// Parses `owner/name`. Returns `None` unless both parts are non-empty and there is exactly one slash.
+    /// Parses `owner/name`, trimming white space around each part (so `" acme/api"` works).
+    /// Returns `None` unless both parts are non-empty and there is exactly one slash.
     pub fn parse(s: &str) -> Option<RepoRef> {
         let (owner, name) = s.split_once('/')?;
+        let (owner, name) = (owner.trim(), name.trim());
         if owner.is_empty() || name.is_empty() || name.contains('/') {
             return None;
         }
@@ -221,5 +223,19 @@ mod tests {
         assert!(RepoRef::parse("a/").is_none());
         assert!(RepoRef::parse("/b").is_none());
         assert!(RepoRef::parse("a/b/c").is_none());
+    }
+
+    #[test]
+    fn repo_ref_parse_trims_owner_and_name() {
+        let want = RepoRef {
+            owner: "acme".into(),
+            name: "api".into(),
+        };
+        for padded in [" acme/api", "acme/api ", "  acme / api	"] {
+            assert_eq!(RepoRef::parse(padded).as_ref(), Some(&want), "{padded:?}");
+        }
+        for bad in [" /api", "acme/ ", " / ", "   "] {
+            assert!(RepoRef::parse(bad).is_none(), "{bad:?}");
+        }
     }
 }

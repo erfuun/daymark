@@ -20,10 +20,14 @@
 
 ## Releases
 
-Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`: it builds
-`daymark.exe` in release mode and publishes
-`Daymark-Desktop-<version>-windows-x64.zip` (the exe, `README.md` and `LICENSE`; `<version>` is the tag without the
-`v`) on a GitHub release. Before tagging, set the version once in the root
+Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`: it checks the
+tag against the workspace version, runs the whole test suite
+(`cargo test --workspace --all-features --locked`), builds `daymark.exe` in
+release mode and publishes `Daymark-Desktop-<version>-windows-x64.zip` (the
+exe, `README.md` and `LICENSE`; `<version>` is the tag without the `v`) on a
+GitHub release, next to
+`Daymark-Desktop-<version>-windows-x64.zip.sha256` (its SHA-256 in
+`sha256sum` format). Before tagging, set the version once in the root
 `Cargo.toml` (`[workspace.package]`) and add the entry to `CHANGELOG.md`.
 
 ## Icons

@@ -12,6 +12,9 @@ written to GitHub.
 
 1. Download `Daymark-Desktop-<version>-windows-x64.zip` from the project's
    GitHub Releases page (for example `Daymark-Desktop-0.1.0-windows-x64.zip`).
+   The `.sha256` file beside it holds its checksum: in PowerShell,
+   `(Get-FileHash Daymark-Desktop-0.1.0-windows-x64.zip).Hash` should match
+   it (case aside).
 2. Unzip it anywhere you like. It holds `daymark.exe`, this README and the
    license. There is no installer.
 3. Run `daymark.exe`. A tray icon appears (it may be in the ^ overflow) and
@@ -63,8 +66,8 @@ need to restart Daymark.
 Press `Ctrl+Alt+Space` anywhere, or pick **Quick add** in the tray menu. A
 small box opens on top of everything, ready for typing.
 
-- **Enter** adds the task to today and closes the box. The keyboard goes back
-  to the app you were in.
+- **Enter** adds the task to the chosen day (Today, or Tomorrow after Tab)
+  and closes the box. The keyboard goes back to the app you were in.
 - **Tab** switches between **Today** and **Tomorrow**; the label beside the
   field shows which.
 - **Esc** closes the box without adding anything.
@@ -137,6 +140,7 @@ The tray tooltip reads `Daymark — N waiting · M failing`:
 - N is the count in Waiting on you.
 - M is the number of your PRs whose CI is failing.
 - A section that failed counts as 0.
+- While GitHub is not connected it reads `Daymark — GitHub not connected`.
 
 The sidebar's Board entry shows N.
 
@@ -153,8 +157,9 @@ workflows = ["deploy.yml"]
 branch = "main"
 ```
 
-`workflows` are workflow file names from `.github/workflows/`. `branch` is
-optional; leave it out to see runs on every branch. With nothing watched,
+`workflows` are workflow file names from `.github/workflows/`; a repository
+with none listed shows no rows. `branch` is optional; leave it out to see runs
+on every branch. Spaces around `owner` and `name` are ignored. With nothing watched,
 Deploys says "Add repos to watch in Settings". A repository that is not
 written as `owner/name` is named there ("Invalid repo 'x' in Settings"). Saving the list in Settings
 refreshes the board straight away.
@@ -186,6 +191,11 @@ works at once. Tray → Quick add opens the box even without a hotkey.
 - Data: `%APPDATA%\Daymark\daymark.redb`
 - Settings: `%APPDATA%\Daymark\settings.toml`
 - Logs: `%LOCALAPPDATA%\Daymark\logs\`
+
+Set the environment variable `DAYMARK_DATA_DIR` to a folder to keep
+everything there instead: the database and `settings.toml` in that folder and
+the logs in its `logs` subfolder. It is meant for trying things out without
+touching your real tasks. Empty or unset means the folders above.
 
 If `settings.toml` has a mistake, Daymark leaves the file as it is, runs on
 the defaults and shows the error in Settings. It leaves Start with Windows as

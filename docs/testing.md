@@ -67,10 +67,21 @@ fast and `daymark-github` needs no delay option. The `board` tests include
 `backoff_without_cache_returns_the_limit_message` covers the same window with
 no cache.
 
+`roll_over_needs_no_github_and_the_later_tick_still_briefs` covers startup
+order: rollover runs with no GitHub source, and the first tick after
+discovery still builds the briefing (with merged PRs) and counts each carried
+task once. `move_task_refuses_a_past_day` covers a drop from a list loaded
+before rollover. The store's `update_task_with_*` tests (in
+`crates/store/tests/tasks.rs`) check that the closure sees the row as
+committed after a rollover, that a failing closure writes nothing and that the
+index follows a changed day.
+
 ## App shell tests
 
 The shell's pure parts are unit-tested in `crates/app`: settings file load and
-save (`settings_file`), paths (`paths`), the log filter (`logging`, which
+save (`settings_file`), paths (`paths`, including the `DAYMARK_DATA_DIR`
+mapping through the pure `AppPaths::resolve`), the database-open error text
+and `.bak-vN` lookup (`main.rs`: `db_open_message`, `db_backups`), the log filter (`logging`, which
 asserts the HTTP crates stay off at every level), hotkey parsing with its
 fallback and the tray tooltip (`shell`), the Run-value decision, the startup
 autostart decision (skipped when the settings file failed to load) and the
@@ -166,8 +177,8 @@ gpui-component's `Root`, as in the app.
     engine has GitHub, the problem clears, the board shows and has
     refreshed.
   - Tooltip and badge. A pure test checks the tray tooltip and badge counts:
-    a failed section counts 0; there is no board yet, or GitHub is not
-    connected.
+    a failed section counts 0; there is no board yet; GitHub is not
+    connected ("Daymark — GitHub not connected", not zero counts).
 - `main_window`: the Board entry's badge shows the waiting count after a
   refresh and disappears when that section then fails.
 - `briefing`: the briefing screen, mostly inside the real `MainWindow`. The
@@ -238,6 +249,23 @@ Tray, hotkey and window behaviour is OS-level and is checked by hand. Run
 Daymark runs at a time, and debug and release builds share the lock, so quit
 one before starting the other.
 
+**Point Daymark at a scratch folder first**, so test tasks, briefings and
+settings never touch your real data. With `DAYMARK_DATA_DIR` set (and not
+empty), the database, `settings.toml` and the `logs` folder all live under
+that folder instead of `%APPDATA%\Daymark` and `%LOCALAPPDATA%\Daymark`:
+
+```powershell
+$env:DAYMARK_DATA_DIR = "$env:TEMP\daymark-manual-test"
+cargo run -p daymark-app
+```
+
+The log's first lines name the folder in use (`data folder: ...`). Below,
+"the data folder" and "the log folder" mean that folder and its `logs`
+subfolder. The Run entry is still the real one: a release build started on a
+fresh scratch folder writes it (the default is `autostart = true`), so for
+release items that do not test autostart, put `autostart = false` in the
+scratch `settings.toml` first. Delete the folder when done.
+
 `Ctrl+Alt+Space` is taken by another program on the development machine. If
 Settings says the hotkey is "Not active", set another combo there first, for
 example `Ctrl+Alt+Shift+F12`, and save.
@@ -267,7 +295,8 @@ example `Ctrl+Alt+Shift+F12`, and save.
    (for example `day_start_hour = = 3`) and launch: the Run value stays
    absent and the log says `Start with Windows left as it is`.
 7. A log file `daymark.<date>.log` exists under
-   `%LOCALAPPDATA%\Daymark\logs` and contains no `gho_` and no
+   the log folder (`%LOCALAPPDATA%\Daymark\logs` without
+   `DAYMARK_DATA_DIR`) and contains no `gho_` and no
    `authorization`.
 8. (release build) No console window appears on launch, at login autostart,
    or when the board refreshes (which runs `gh`). At login the main window
@@ -277,7 +306,8 @@ example `Ctrl+Alt+Shift+F12`, and save.
 
 ### Main window checklist
 
-Run `cargo run -p daymark-app`. These use the real data folder, so delete the
+Run `cargo run -p daymark-app` with `DAYMARK_DATA_DIR` set to a scratch
+folder (see above). Without it these use the real data folder, so delete the
 test tasks afterwards (Drop them).
 
 1. The window follows Windows' light/dark setting. Switch it in Settings,
@@ -354,7 +384,7 @@ from GitHub.
    to watch in Settings".
 7. Rename `gh.exe` out of `PATH` (or run in a shell without it) and launch:
    Board says "Install GitHub CLI: winget install GitHub.cli". The tray
-   tooltip says "Daymark — 0 waiting · 0 failing", and the log does not
+   tooltip says "Daymark — GitHub not connected", and the log does not
    repeat a board warning every poll interval. Put `gh` back and choose Try
    again: the button spins, the board appears, and the tooltip shows counts
    again.
@@ -411,9 +441,10 @@ data folder, so Drop the test tasks afterwards.
 
 ### Briefing checklist
 
-Run `cargo run -p daymark-app` with a copy of your data, or accept that these
-steps store a real briefing and roll today's open tasks over in the real data
-folder. Daymark has no way to delete a stored briefing. Restore the day start
+Run `cargo run -p daymark-app` with `DAYMARK_DATA_DIR` set to a scratch
+folder (see above; copy your `daymark.redb` into it to test with real tasks).
+Without it these steps store a real briefing and roll today's open tasks over
+in the real data folder, and Daymark has no way to delete a stored briefing. Restore the day start
 in Settings afterwards.
 
 1. Leave Daymark running for at least one day tick (startup is enough on the

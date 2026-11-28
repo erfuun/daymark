@@ -5,7 +5,7 @@ use std::time::Duration;
 use daymark_core::{
     app_day, build_briefing, day_start_instant, Briefing, BriefingInput, DayStart, MergedPr,
 };
-use daymark_store::StoreError;
+use daymark_store::{RolloverOutcome, StoreError};
 use jiff::{civil::Date, Timestamp};
 
 use super::Engine;
@@ -49,6 +49,17 @@ impl Engine {
         self.store.put_briefing(&briefing)?;
         self.store.set_last_briefing_at(now_ts)?;
         Ok(Some(briefing))
+    }
+
+    /// Runs only the rollover part of [`Engine::tick`]: carries open tasks from earlier days
+    /// onto the clock's app day, once per app day. Needs no GitHub, so startup runs it before
+    /// token discovery and Today shows yesterday's open tasks at once. The briefing is left to
+    /// the next tick, whose trigger does not depend on what rollover moved. Runs one at a time
+    /// with `tick`.
+    pub async fn roll_over(&self) -> Result<RolloverOutcome, StoreError> {
+        let _single_flight = self.tick_lock.lock().await;
+        let today = app_day(&self.clock.now(), self.day_start());
+        self.store.apply_rollover(today)
     }
 
     /// Builds the briefing for the current app day so far (since the day started). Not stored.
@@ -146,6 +157,7 @@ mod tests {
     use std::time::Duration;
 
     use daymark_github::GhError;
+    use daymark_store::RolloverOutcome;
     use jiff::ToSpan;
 
     use crate::engine::testutil::*;
@@ -201,6 +213,41 @@ mod tests {
         assert_eq!(b.day, h.engine.today());
         assert_eq!(h.engine.briefing(b.day).unwrap().unwrap(), b);
         assert!(h.engine.tick().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn roll_over_needs_no_github_and_the_later_tick_still_briefs() {
+        let h = harness(DAY1);
+        h.engine.tick().await.unwrap();
+        let day1 = h.engine.today();
+        h.engine.add_task("B", day1).unwrap();
+        h.clock.advance(1.day());
+        // Startup before GitHub discovery has answered.
+        h.engine.set_github(None);
+        assert_eq!(
+            h.engine.roll_over().await.unwrap(),
+            RolloverOutcome::Rolled { moved: 1 }
+        );
+        let day2 = h.engine.today();
+        let today = h.engine.tasks_on(day2).unwrap();
+        assert_eq!((today.len(), today[0].carried_over), (1, 1));
+        assert!(h.engine.tasks_on(day1).unwrap().is_empty());
+        assert!(
+            h.engine.briefing(day2).unwrap().is_none(),
+            "no briefing yet"
+        );
+        assert_eq!(
+            h.engine.roll_over().await.unwrap(),
+            RolloverOutcome::AlreadyDone
+        );
+
+        // Discovery answers; the first tick briefs with merged PRs and counts B once.
+        h.engine.set_github(Some(h.gh.clone()));
+        let b = h.engine.tick().await.unwrap().expect("briefing");
+        assert_eq!(b.carried_over.len(), 1);
+        assert_eq!(b.carried_over[0].carried_over, 1);
+        assert_eq!(b.merged, Some(Vec::new()));
+        assert_eq!(h.gh.merged_by_me_since_calls(), 1);
     }
 
     #[tokio::test]

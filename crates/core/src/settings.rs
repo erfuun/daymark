@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::github::RepoRef;
 use crate::time::DayStart;
 
 /// Minimum allowed poll interval, in seconds.
@@ -29,10 +30,11 @@ pub enum SettingsError {
 pub struct WatchedRepo {
     /// Repository as `owner/name`.
     pub repo: String,
-    /// Workflow names or files to watch (empty means all).
+    /// Workflow files to watch. Empty watches nothing: the board fetches runs only for the
+    /// workflows listed here.
     #[serde(default)]
     pub workflows: Vec<String>,
-    /// Branch to watch; `None` means the default branch.
+    /// Branch to watch; `None` shows runs on every branch.
     #[serde(default)]
     pub branch: Option<String>,
 }
@@ -93,12 +95,8 @@ impl Settings {
             return Err(SettingsError::PollTooShort(self.poll_interval_secs));
         }
         for w in &self.watched {
-            let mut parts = w.repo.split('/');
-            let ok = matches!(
-                (parts.next(), parts.next(), parts.next()),
-                (Some(o), Some(n), None) if !o.trim().is_empty() && !n.trim().is_empty()
-            );
-            if !ok {
+            // The same rule the board uses, so a repo that validates is one it can watch.
+            if RepoRef::parse(&w.repo).is_none() {
                 return Err(SettingsError::BadRepo(w.repo.clone()));
             }
         }
@@ -168,6 +166,15 @@ workflows = []"
                 "{bad:?} should be rejected"
             );
         }
+    }
+    #[test]
+    fn padded_repo_is_accepted() {
+        let toml = "[[watched]]
+repo = \" acme/api \"
+workflows = [\"ci.yml\"]";
+        let s = Settings::from_toml(toml).unwrap();
+        let repo = RepoRef::parse(&s.watched[0].repo).unwrap();
+        assert_eq!(repo.to_string(), "acme/api");
     }
     #[test]
     fn garbage_is_parse_error() {

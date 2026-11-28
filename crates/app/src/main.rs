@@ -94,6 +94,7 @@ fn main() {
         Err(e) => (None, Some(e)),
     };
     tracing::info!("Daymark Desktop {} starting", env!("CARGO_PKG_VERSION"));
+    tracing::info!("data folder: {}", paths.data_dir.display());
 
     let loaded = load_settings(&paths.settings);
     // Decided before the settings move into shared state: a file that could not be used leaves
@@ -106,12 +107,7 @@ fn main() {
 
     let store = match Store::open(&paths.db) {
         Ok(store) => store,
-        Err(e) => {
-            return fatal(format!(
-                "Could not open the database at {}: {e}",
-                paths.db.display()
-            ))
-        }
+        Err(e) => return fatal(db_open_message(&paths.db, &e, &db_backups(&paths.db))),
     };
 
     let rt = match Rt::start() {
@@ -274,6 +270,17 @@ fn start_engine(cx: &mut App) {
     // Until discovery answers, the Board says "Connecting to GitHub…" and Refresh waits.
     board.update(cx, |m, cx| m.set_connecting(true, cx));
     cx.spawn(async move |cx: &mut AsyncApp| {
+        // Rollover needs no GitHub, so it runs before discovery (which can take up to 20 s):
+        // Today shows yesterday's open tasks at once and nobody adds them again. The briefing
+        // waits for the first tick below, after discovery, so it can include merged PRs.
+        let e = engine.clone();
+        match rt.run(async move { e.roll_over().await }).await {
+            Ok(Ok(outcome)) => tracing::info!("startup rollover: {outcome:?}"),
+            Ok(Err(e)) => tracing::warn!("startup rollover failed: {e}"),
+            Err(e) => tracing::error!("startup rollover: {e}"),
+        }
+        cx.update(reload_main_tasks);
+
         // `gh` runs on the blocking pool, with a time limit, so a hung `gh` cannot hold back
         // the day tick. The engine's locks are only taken on the runtime, never on this (UI)
         // thread.
@@ -329,11 +336,7 @@ fn start_engine(cx: &mut App) {
                 cx.update(|cx| inbox.update(cx, |i, cx| i.restore_unseen(e, rt, cx)));
             }
             // Rollover may have moved tasks onto today: the lists re-read after every tick.
-            cx.update(|cx| {
-                if let Some(view) = cx.global::<AppState>().main_view.clone() {
-                    view.update(cx, |v, cx| v.reload_tasks(cx));
-                }
-            });
+            cx.update(reload_main_tasks);
             cx.background_executor().timer(TICK_EVERY).await;
         })
         .detach();
@@ -400,6 +403,13 @@ fn start_engine(cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// Re-reads the main window's task lists, if the window exists.
+fn reload_main_tasks(cx: &mut App) {
+    if let Some(view) = cx.global::<AppState>().main_view.clone() {
+        view.update(cx, |v, cx| v.reload_tasks(cx));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -550,6 +560,73 @@ impl SystemHooks for AppHooks {
 // ---------------------------------------------------------------------------------------------
 // Fatal startup errors.
 
+/// The `<db>.bak-v<N>` copies next to the database, which a migration leaves behind.
+fn db_backups(db: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let (Some(dir), Some(name)) = (db.parent(), db.file_name()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{}.bak-v", name.to_string_lossy());
+    let mut found: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(&prefix))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// What the fatal window says when the database cannot be opened: what went wrong, and what
+/// the user can do about it. `backups` are the `.bak-vN` copies found next to `db`.
+fn db_open_message(
+    db: &std::path::Path,
+    e: &daymark_store::StoreError,
+    backups: &[std::path::PathBuf],
+) -> String {
+    use daymark_store::StoreError;
+    let path = db.display();
+    let name = db
+        .file_name()
+        .map_or_else(|| "daymark.redb".into(), |n| n.to_string_lossy());
+    match e {
+        // The data is fine; this build is too old for it. Moving the file would look like
+        // every task was lost.
+        StoreError::NewerSchema { .. } => format!(
+            "The database at {path} was written by a newer Daymark ({e}). Your tasks are \
+             safe in it: do not move or delete it. Install the newer Daymark, then start it."
+        ),
+        StoreError::Locked => format!(
+            "The database at {path} is open in another Daymark ({e}). Quit that one (tray \
+             menu, Quit), then start Daymark again."
+        ),
+        StoreError::Io(_) => format!(
+            "Could not open the database at {path}: {e}. Check that the file and its folder \
+             can be read and written (not read-only, not held by another program), then \
+             start Daymark again."
+        ),
+        StoreError::Corrupt(_) | StoreError::Codec(_) | StoreError::Db(_) => {
+            let restore = match backups.last() {
+                Some(bak) => format!(
+                    " Or restore the backup instead: {} is next to it; rename it to {name} \
+                     once the damaged file is out of the way.",
+                    bak.display()
+                ),
+                None => String::new(),
+            };
+            format!(
+                "Could not read the database at {path}: {e}. To start over, Quit Daymark, \
+                 then move or rename that file (for example to {name}.damaged) so it is kept \
+                 for later.{restore} Then start Daymark again: with no file there, it \
+                 creates a new, empty database."
+            )
+        }
+    }
+}
+
 /// Shows `message` in a small window and returns once the user closes it.
 fn fatal(message: String) {
     tracing::error!("{message}");
@@ -557,7 +634,7 @@ fn fatal(message: String) {
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             gpui_component::init(cx);
-            let bounds = Bounds::centered(None, size(px(520.), px(220.)), cx);
+            let bounds = Bounds::centered(None, size(px(600.), px(320.)), cx);
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some(APP_TITLE.into()),
@@ -599,5 +676,78 @@ impl Render for ErrorView {
                     .label("Quit")
                     .on_click(|_, _, cx| cx.quit()),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use daymark_store::StoreError;
+
+    use super::{db_backups, db_open_message};
+
+    const DB: &str = r"C:\Users\me\AppData\Roaming\Daymark\daymark.redb";
+
+    #[test]
+    fn corrupt_db_message_names_the_way_out() {
+        for e in [
+            StoreError::Corrupt("bad page".into()),
+            StoreError::Codec("unexpected end".into()),
+            StoreError::Db("table mismatch".into()),
+        ] {
+            let msg = db_open_message(Path::new(DB), &e, &[]);
+            assert!(msg.contains(DB), "{msg}");
+            assert!(msg.contains(&e.to_string()), "{msg}");
+            assert!(msg.contains("Quit Daymark"), "{msg}");
+            assert!(msg.contains("move or rename"), "{msg}");
+            assert!(msg.contains("start Daymark again"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn corrupt_db_message_offers_a_backup_when_there_is_one() {
+        let bak = PathBuf::from(format!("{DB}.bak-v1"));
+        let e = StoreError::Corrupt("bad page".into());
+        let msg = db_open_message(Path::new(DB), &e, std::slice::from_ref(&bak));
+        assert!(msg.contains(&bak.display().to_string()), "{msg}");
+        assert!(msg.contains("rename it to daymark.redb"), "{msg}");
+        let without = db_open_message(Path::new(DB), &e, &[]);
+        assert!(!without.contains(".bak-v"), "{without}");
+    }
+
+    #[test]
+    fn newer_or_locked_db_is_never_moved_aside() {
+        let newer = StoreError::NewerSchema {
+            found: 3,
+            supported: 1,
+        };
+        let msg = db_open_message(Path::new(DB), &newer, &[]);
+        assert!(msg.contains("newer Daymark"), "{msg}");
+        assert!(!msg.contains("move or rename"), "{msg}");
+        let msg = db_open_message(Path::new(DB), &StoreError::Locked, &[]);
+        assert!(msg.contains("start Daymark again"), "{msg}");
+        assert!(!msg.contains("move or rename"), "{msg}");
+    }
+
+    #[test]
+    fn backups_are_found_next_to_the_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("daymark.redb");
+        for name in [
+            "daymark.redb",
+            "daymark.redb.bak-v2",
+            "daymark.redb.bak-v1",
+            "other.bak-v1",
+        ] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        assert_eq!(
+            db_backups(&db),
+            [
+                dir.path().join("daymark.redb.bak-v1"),
+                dir.path().join("daymark.redb.bak-v2")
+            ]
+        );
     }
 }
