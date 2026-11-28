@@ -71,7 +71,10 @@ example `Ctrl+Alt+Shift+F12`) and save. It works at once.
 - **Your PRs**: your open pull requests. Each row shows its CI state (✓
   passing, ✗ failing, ● running, – no checks), its review state, and Draft
   or Conflicts when they apply.
-- **Deploys**: the latest run of each watched workflow (see below).
+- **Deploys**: one row per watched workflow (see below). The row shows the
+  latest run's status, branch and time. Up to four small marks after it
+  show the runs before that, newest first: ✓ succeeded, ✗ failed,
+  ● running, – anything else.
 
 Click a row to open it on GitHub. The header says when the board was last
 updated. **Refresh** updates it now, and the board also refreshes on its own
@@ -80,8 +83,12 @@ every poll interval (3 minutes by default, set in Settings).
 - **Offline:** the last board stays on screen with its age.
 - **A section fails** (for example, an organisation needs SSO): its error
   shows in place of its rows, and the other sections still show.
-- **Rate limited:** the header says `Rate limited — next refresh HH:MM`, and
-  Refresh stays off until then.
+- **Rate limited:** the header says `Rate limited — next refresh HH:MM`.
+  Refresh stays off until then, and Daymark makes no GitHub calls before
+  that time, whatever asks for a refresh.
+- **Starting up:** until Daymark has asked `gh` for the login, the header
+  says "Connecting to GitHub…" and Refresh waits. The cached board shows
+  meanwhile.
 
 The tray tooltip reads `Daymark — N waiting · M failing`:
 - N is the count in Waiting on you.
@@ -105,7 +112,8 @@ branch = "main"
 
 `workflows` are workflow file names from `.github/workflows/`. `branch` is
 optional; leave it out to see runs on every branch. With nothing watched,
-Deploys says "Add repos to watch in Settings". Saving the list in Settings
+Deploys says "Add repos to watch in Settings". A repository that is not
+written as `owner/name` is named there ("Invalid repo 'x' in Settings"). Saving the list in Settings
 refreshes the board straight away.
 
 ## Hotkeys

@@ -49,7 +49,13 @@ starting at 09:00 in `Asia/Tehran` (day start 04:00, so "next day" is
 `#[tokio::test(start_paused = true)]`, which auto-advances tokio time, together
 with `SlowMerged`, a test-local `GitHubSource` that delays only
 `merged_by_me_since` and forwards everything else to the fake. The suite stays
-fast and `daymark-github` needs no delay option.
+fast and `daymark-github` needs no delay option. The `board` tests include
+`no_github_calls_inside_the_backoff`. It checks the fake's call counters:
+- after a rate limit, a refresh three minutes later is still inside the
+  window: it makes no call and returns the cache marked with the reset time;
+- past the reset, the calls resume.
+`backoff_without_cache_returns_the_limit_message` covers the same window with
+no cache.
 
 ## App shell tests
 
@@ -121,8 +127,24 @@ gpui-component's `Root`, as in the app.
   - Rate limits. A rate limit that resets later shows "Rate limited — next
     refresh 09:10", disables Refresh and makes no GitHub call; the view's
     own GPUI timer re-renders it, and once the clock passes the reset
-    Refresh works again. A reset time already in the past (an all-failed
-    refresh keeps it) leaves Refresh enabled.
+    Refresh works again. Every Refresh in these tests is a click on the
+    drawn button. A reset time already in the past (an all-failed refresh
+    keeps it) leaves Refresh enabled. A rate limit hit by a clicked Refresh
+    also holds back the poll loop's next refresh, one poll interval later:
+    `waiting_on_me_calls` does not change.
+  - Connecting. While startup is still connecting, the header says
+    "Connecting to GitHub…" and a click on Refresh makes no call. Once it
+    ends, Refresh works.
+  - Settings save during a refresh. The source is a test-local `Gated` that
+    holds `waiting_on_me` until the test opens it. A refresh starts with
+    nothing watched and stalls. A save adds a watched repo, and
+    `refresh_after_current` is asked for. Once released, the stale refresh
+    finishes and a second one runs with the new list, so the new repo's row
+    appears.
+  - Deploy history. With five runs, the row opens the latest one and shows
+    the four before it as `✗ ● ✓ –`. A watched repo that is not
+    `owner/name` shows "Invalid repo 'not-a-repo' in Settings", and next to
+    a good repo the good one keeps its row.
   - Setup screen. With `Problems::github` set to `NotLoggedIn` it shows
     "gh auth login"; `GhMissing` shows "winget install GitHub.cli".
   - Try again, driven by real clicks on the button, with the tokio context

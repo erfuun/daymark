@@ -331,16 +331,31 @@ view exists.
     loop's, the Refresh button's and "Try again"'s. It runs
     `Engine::refresh_board` on the runtime, and the oneshot it returns gets
     the snapshot now on screen. A refresh asked for while one runs joins it
-    instead of calling GitHub again. A store failure leaves the old snapshot
+    instead of calling GitHub again. The exception is the poll loop after a
+    settings save, which calls `BoardModel::refresh_after_current`: the
+    running refresh may have read the old watched list, so a new refresh
+    queues behind it, and every request made meanwhile shares that one. A store failure leaves the old snapshot
     up with an error line. GitHub failures come back per section, and an
     all-failed refresh returns the cache.
   - **The view.** `BoardView` draws Waiting on you, Your PRs and Deploys. A
     section that failed shows its message instead of rows. The header shows
     "Updated N min ago" from `fetched_at`.
+  - **Deploys.** There is one row per watched workflow. The row shows the
+    latest run. Up to 4 earlier runs show as dots (✓ / ✗ / ● / –), from the
+    5 runs the engine fetches. Notes take the place of rows in these cases:
+    - nothing is watched: "Add repos to watch in Settings";
+    - a watched repo fails `RepoRef::parse`: "Invalid repo 'x' in
+      Settings", one note per bad repo (the engine skips it, so it would
+      never get runs);
+    - no repo has workflow files;
+    - no runs are loaded yet.
   - **Rate limits.** "Rate limited — next refresh HH:MM" shows only while
     `rate_limited_until` is still in the future. An all-failed refresh can
     hand back a reset time already past, and that does not count. Refresh is
-    off while a refresh runs or a limit is in force. A 30 s GPUI timer
+    off while a refresh runs, while a limit is in force, or while startup is
+    still asking `gh` for a token (`BoardModel::set_connecting`, set by
+    `start_engine` around discovery). In that last case the header says
+    "Connecting to GitHub…". A 30 s GPUI timer
     re-renders the view, so the age moves on and Refresh comes back when the
     limit ends. HH:MM is in the engine clock's time zone.
   - **Opening rows.** Rows open their URL with `cx.open_url`, but only
@@ -436,4 +451,9 @@ watched repo and workflow, with the three sections running concurrently and
 failing independently. If every section fails, the cache is kept and returned.
 A rate-limit error sets `rate_limited_until` (the latest `reset_at`, or now plus
 60 s without one); `next_refresh_in` returns the poll interval or the time left
-until then, whichever is longer, and the app's poll timer uses it.
+until then, whichever is longer, and the app's poll timer uses it. Until that
+time has passed, `refresh_board` makes no GitHub call at all, whoever calls it
+(the poll timer, a settings-save wake, the Refresh button). It returns the
+cache, or with no cache a snapshot carrying the rate-limit message, with
+`rate_limited_until` set to the reset. The poll loop therefore keeps no backoff
+of its own.

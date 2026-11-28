@@ -26,8 +26,34 @@ impl Engine {
     /// The three sections (waiting, my PRs, deploys) are fetched concurrently and fail
     /// independently. If every section failed, the cache is left alone and the cached snapshot
     /// (or, with no cache, the failed one) is returned.
+    ///
+    /// While a rate limit from an earlier refresh is still in force, it makes no GitHub call at
+    /// all, whoever asks (the poll timer, a settings save, the Refresh button): it returns the
+    /// cached snapshot with `rate_limited_until` set to the reset time.
     pub async fn refresh_board(&self) -> Result<BoardSnapshot, StoreError> {
         let now = self.clock.now().timestamp();
+        let backoff = *self.backoff_until.lock().expect("backoff lock");
+        if let Some(until) = backoff.filter(|until| *until > now) {
+            tracing::info!("board refresh skipped: GitHub asked us to wait");
+            let mut shown = match self.store.board()? {
+                Some(cached) => cached,
+                None => {
+                    let msg = GhError::RateLimited {
+                        reset_at: Some(until),
+                    }
+                    .to_string();
+                    BoardSnapshot {
+                        waiting: Err(msg.clone()),
+                        my_prs: Err(msg),
+                        deploys: Vec::new(),
+                        fetched_at: now,
+                        rate_limited_until: None,
+                    }
+                }
+            };
+            shown.rate_limited_until = Some(until);
+            return Ok(shown);
+        }
         let watched = self.settings.read().expect("settings lock").watched.clone();
         let mut errors: Vec<GhError> = Vec::new();
 
@@ -255,6 +281,7 @@ mod tests {
         );
 
         h.gh.set_waiting_on_me(Ok(vec![]));
+        h.clock.advance(11.minutes());
         let ok = h.engine.refresh_board().await.unwrap();
         assert_eq!(ok.rate_limited_until, None);
         assert_eq!(
@@ -320,11 +347,79 @@ mod tests {
         h.gh.set_waiting_on_me(Err(limited.clone()));
         h.gh.set_my_open_prs(Err(limited));
         h.engine.refresh_board().await.unwrap();
-        // Next refresh fails entirely, but not because of a rate limit.
+        // Past the reset (no refresh is made inside the window), a refresh fails entirely,
+        // but not because of a rate limit.
+        h.clock.advance(11.minutes());
         h.gh.set_waiting_on_me(Err(GhError::Network("x".into())));
         h.gh.set_my_open_prs(Err(GhError::Network("x".into())));
         let snap = h.engine.refresh_board().await.unwrap();
-        assert_eq!(snap.rate_limited_until, Some(reset));
-        assert!(h.engine.next_refresh_in(&snap) > std::time::Duration::from_secs(590));
+        assert_eq!(
+            snap.rate_limited_until,
+            Some(reset),
+            "the old reset stays on it"
+        );
+        assert_eq!(
+            h.engine.next_refresh_in(&snap),
+            std::time::Duration::from_secs(180)
+        );
+    }
+
+    #[tokio::test]
+    async fn no_github_calls_inside_the_backoff() {
+        let h = harness(DAY1);
+        h.settings.write().unwrap().watched = vec![WatchedRepo {
+            repo: "o/r".into(),
+            workflows: vec!["deploy.yml".into()],
+            branch: None,
+        }];
+        h.gh.set_waiting_on_me(Ok(vec![item(1)]));
+        let good = h.engine.refresh_board().await.unwrap();
+        let reset = h.clock.now().timestamp() + SignedDuration::from_mins(10);
+        h.gh.set_my_open_prs(Err(GhError::RateLimited {
+            reset_at: Some(reset),
+        }));
+        let limited = h.engine.refresh_board().await.unwrap();
+        assert_eq!(limited.rate_limited_until, Some(reset));
+        let calls = || {
+            (
+                h.gh.waiting_on_me_calls(),
+                h.gh.my_open_prs_calls(),
+                h.gh.workflow_runs_calls(),
+            )
+        };
+        let before = calls();
+
+        // Three minutes on (a poll interval), still inside the window: no call at all, and the
+        // cache comes back marked with the reset time.
+        h.gh.set_my_open_prs(Ok(vec![]));
+        h.clock.advance(3.minutes());
+        let held = h.engine.refresh_board().await.unwrap();
+        assert_eq!(calls(), before);
+        assert_eq!(held.rate_limited_until, Some(reset));
+        assert_eq!(held.waiting, good.waiting);
+        assert!(h.engine.next_refresh_in(&held) > std::time::Duration::from_secs(400));
+
+        // Past the reset, calls resume.
+        h.clock.advance(8.minutes());
+        let fresh = h.engine.refresh_board().await.unwrap();
+        assert_eq!(calls(), (before.0 + 1, before.1 + 1, before.2 + 1));
+        assert_eq!(fresh.rate_limited_until, None);
+    }
+
+    #[tokio::test]
+    async fn backoff_without_cache_returns_the_limit_message() {
+        let h = harness(DAY1);
+        let reset = h.clock.now().timestamp() + SignedDuration::from_mins(10);
+        let limited = GhError::RateLimited {
+            reset_at: Some(reset),
+        };
+        h.gh.set_waiting_on_me(Err(limited.clone()));
+        h.gh.set_my_open_prs(Err(limited));
+        h.engine.refresh_board().await.unwrap();
+        let calls = h.gh.waiting_on_me_calls();
+        let held = h.engine.refresh_board().await.unwrap();
+        assert_eq!(h.gh.waiting_on_me_calls(), calls);
+        assert!(held.waiting.unwrap_err().contains("rate limit"));
+        assert_eq!(held.rate_limited_until, Some(reset));
     }
 }

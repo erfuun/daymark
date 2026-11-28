@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use daymark_core::github::{
-    CiState, DeployStatus, ItemKind, PullRequest, ReviewState, RunConclusion, RunStatus,
+    CiState, DeployStatus, ItemKind, PullRequest, RepoRef, ReviewState, RunConclusion, RunStatus,
     WaitReason, WorkItem, WorkflowRun,
 };
 use daymark_core::BoardSnapshot;
@@ -43,10 +43,14 @@ pub struct BoardModel {
     rt: Rt,
     snapshot: Option<BoardSnapshot>,
     refreshing: bool,
+    /// Startup token discovery has not answered yet.
+    connecting: bool,
     /// Why the last refresh failed (the store, not GitHub: GitHub errors are per section).
     error: Option<String>,
     /// Everyone waiting on the running refresh.
     waiters: Vec<oneshot::Sender<RefreshResult>>,
+    /// Everyone waiting on a refresh that starts once the running one ends.
+    queued: Vec<oneshot::Sender<RefreshResult>>,
 }
 
 impl BoardModel {
@@ -83,8 +87,10 @@ impl BoardModel {
             rt,
             snapshot: None,
             refreshing: false,
+            connecting: false,
             error: None,
             waiters: Vec::new(),
+            queued: Vec::new(),
         }
     }
 
@@ -98,14 +104,46 @@ impl BoardModel {
         self.refreshing
     }
 
+    /// Whether startup is still asking `gh` for a token. Refresh waits for it.
+    pub fn connecting(&self) -> bool {
+        self.connecting
+    }
+
+    /// Marks startup token discovery as running (`true`) or answered, either way (`false`).
+    pub fn set_connecting(&mut self, connecting: bool, cx: &mut Context<Self>) {
+        if self.connecting != connecting {
+            self.connecting = connecting;
+            cx.notify();
+        }
+    }
+
     /// Refreshes the board on the runtime and shows the result. Joins the refresh already
     /// running, if any. The receiver gets the snapshot now on screen.
     pub fn refresh(&mut self, cx: &mut Context<Self>) -> oneshot::Receiver<RefreshResult> {
         let (tx, rx) = oneshot::channel();
         self.waiters.push(tx);
-        if self.refreshing {
-            return rx;
+        if !self.refreshing {
+            self.start(cx);
         }
+        rx
+    }
+
+    /// Like [`BoardModel::refresh`], but never joins a refresh already running: that one may
+    /// have read settings that have since changed (a new watched repo), so a new refresh runs
+    /// once it ends. Several such requests share that one queued refresh.
+    pub fn refresh_after_current(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<RefreshResult> {
+        if !self.refreshing {
+            return self.refresh(cx);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.queued.push(tx);
+        rx
+    }
+
+    fn start(&mut self, cx: &mut Context<Self>) {
         self.refreshing = true;
         cx.notify();
         let engine = self.engine.clone();
@@ -119,7 +157,6 @@ impl BoardModel {
             let _ = this.update(cx, |m, cx| m.finish(result, cx));
         })
         .detach();
-        rx
     }
 
     fn finish(&mut self, result: RefreshResult, cx: &mut Context<Self>) {
@@ -147,6 +184,10 @@ impl BoardModel {
         }
         for waiter in self.waiters.drain(..) {
             let _ = waiter.send(result.clone());
+        }
+        if !self.queued.is_empty() {
+            self.waiters = std::mem::take(&mut self.queued);
+            self.start(cx);
         }
         cx.notify();
     }
@@ -256,19 +297,43 @@ fn run_chip(run: &WorkflowRun) -> (String, Tone) {
     (text.to_string(), tone)
 }
 
+/// The small mark for an earlier run in a deploy row's history.
+fn run_dot(run: &WorkflowRun) -> (&'static str, Tone) {
+    match (run.status, &run.conclusion) {
+        (RunStatus::Queued | RunStatus::InProgress, _) => ("●", Tone::Busy),
+        (RunStatus::Completed, Some(RunConclusion::Success)) => ("✓", Tone::Good),
+        (RunStatus::Completed, Some(RunConclusion::Failure)) => ("✗", Tone::Bad),
+        (RunStatus::Completed, _) => ("–", Tone::Plain),
+    }
+}
+
+/// How many earlier runs a deploy row shows as dots, after the latest.
+const HISTORY_DOTS: usize = 4;
+
+/// What Deploys shows under its title: notes, then (if `rows`) one row per watched workflow.
+struct DeployPlan {
+    notes: Vec<String>,
+    rows: bool,
+}
+
 /// The header line and whether Refresh can be used.
 struct Header {
     updated: String,
     /// "Rate limited — next refresh HH:MM" while the limit is still in force.
     limited: Option<String>,
     refreshing: bool,
+    /// Startup is still asking `gh` for a token.
+    connecting: bool,
 }
 
 impl Header {
     fn can_refresh(&self) -> bool {
-        !self.refreshing && self.limited.is_none()
+        !self.refreshing && !self.connecting && self.limited.is_none()
     }
 }
+
+/// Shown in the header until startup token discovery answers.
+const CONNECTING: &str = "Connecting to GitHub…";
 
 /// A board section, for tests.
 #[cfg(test)]
@@ -315,7 +380,8 @@ impl BoardView {
         }
     }
 
-    /// Refreshes now, unless a refresh is running or GitHub asked us to wait.
+    /// Refreshes now, unless a refresh is running, startup is still connecting, or GitHub
+    /// asked us to wait.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if !self.header(cx).can_refresh() {
             return;
@@ -351,6 +417,7 @@ impl BoardView {
             updated,
             limited,
             refreshing: model.refreshing(),
+            connecting: model.connecting(),
         }
     }
 
@@ -366,27 +433,44 @@ impl BoardView {
         cx.notify();
     }
 
-    /// The deploy note shown instead of rows, if any.
-    fn deploys_note_text(&self, snapshot: &BoardSnapshot) -> Option<&'static str> {
-        let (repos, workflows) = self
+    /// What Deploys shows, from the watched list in effect and the snapshot.
+    fn deploy_plan(&self, snapshot: &BoardSnapshot) -> DeployPlan {
+        let watched = self
             .deps
             .settings
             .read()
-            .map(|s| {
-                let workflows = s.watched.iter().any(|w| !w.workflows.is_empty());
-                (!s.watched.is_empty(), workflows)
-            })
-            .unwrap_or((true, true));
-        if !repos {
-            Some("Add repos to watch in Settings")
-        } else if !workflows {
-            // The engine fetches runs per workflow file, so a repo alone shows nothing.
-            Some("Add the workflow files to watch in Settings (for example owner/name: deploy.yml)")
-        } else if snapshot.deploys.is_empty() {
-            Some("No deploy runs yet. They load on the next refresh.")
-        } else {
-            None
+            .map(|s| s.watched.clone())
+            .unwrap_or_default();
+        if watched.is_empty() {
+            return DeployPlan {
+                notes: vec!["Add repos to watch in Settings".to_string()],
+                rows: false,
+            };
         }
+        // The engine skips these, so they would never get runs.
+        let mut notes: Vec<String> = watched
+            .iter()
+            .filter(|w| RepoRef::parse(&w.repo).is_none())
+            .map(|w| format!("Invalid repo '{}' in Settings", w.repo))
+            .collect();
+        // The engine fetches runs per workflow file, so a repo alone shows nothing.
+        let fetched = watched
+            .iter()
+            .any(|w| RepoRef::parse(&w.repo).is_some() && !w.workflows.is_empty());
+        if !fetched {
+            if notes.is_empty() {
+                notes.push(
+                    "Add the workflow files to watch in Settings (for example owner/name: deploy.yml)"
+                        .to_string(),
+                );
+            }
+            return DeployPlan { notes, rows: false };
+        }
+        if snapshot.deploys.is_empty() {
+            notes.push("No deploy runs yet. They load on the next refresh.".to_string());
+            return DeployPlan { notes, rows: false };
+        }
+        DeployPlan { notes, rows: true }
     }
 
     /// One clickable row: `owner/name#1`, the title, chips and the time.
@@ -515,8 +599,25 @@ impl BoardView {
                     .into_any_element(),
                 Some(run) => {
                     let (text, tone) = run_chip(run);
+                    let dot_color = |tone| match tone {
+                        Tone::Good => cx.theme().success,
+                        Tone::Bad => cx.theme().danger,
+                        Tone::Busy => cx.theme().warning,
+                        Tone::Plain => muted,
+                    };
+                    // The runs come newest first: the row is the latest, the dots the ones before.
+                    let history = h_flex()
+                        .debug_selector(move || format!("deploy-{i}-history"))
+                        .flex_none()
+                        .gap_1()
+                        .text_xs()
+                        .children(runs.iter().skip(1).take(HISTORY_DOTS).map(|r| {
+                            let (mark, tone) = run_dot(r);
+                            div().text_color(dot_color(tone)).child(mark)
+                        }));
                     let chips = vec![
                         chip(text, tone).into_any_element(),
+                        history.into_any_element(),
                         div()
                             .flex_none()
                             .text_sm()
@@ -555,6 +656,15 @@ impl BoardView {
                     .child("Board"),
             )
             .child(div().text_sm().text_color(muted).child(header.updated))
+            .when(header.connecting, |row| {
+                row.child(
+                    div()
+                        .debug_selector(|| "board-connecting".into())
+                        .text_sm()
+                        .text_color(muted)
+                        .child(CONNECTING),
+                )
+            })
             .children(
                 header
                     .limited
@@ -628,15 +738,30 @@ impl BoardView {
                         .map(|(i, pr)| self.pr_row(i, pr, now, cx))
                         .collect(),
                 };
-                let deploys = match self.deploys_note_text(snapshot) {
-                    Some(text) => vec![note(text.to_string(), "deploys-note").into_any_element()],
-                    None => snapshot
-                        .deploys
-                        .iter()
-                        .enumerate()
-                        .map(|(i, d)| self.deploy_row(i, d, now, cx))
-                        .collect(),
-                };
+                let plan = self.deploy_plan(snapshot);
+                let mut deploys: Vec<AnyElement> = plan
+                    .notes
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, text)| {
+                        div()
+                            .debug_selector(move || format!("deploys-note-{i}"))
+                            .px_2()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(text)
+                            .into_any_element()
+                    })
+                    .collect();
+                if plan.rows {
+                    deploys.extend(
+                        snapshot
+                            .deploys
+                            .iter()
+                            .enumerate()
+                            .map(|(i, d)| self.deploy_row(i, d, now, cx)),
+                    );
+                }
                 let waiting_count = snapshot.waiting.as_ref().ok().map(Vec::len);
                 let mine_count = snapshot.my_prs.as_ref().ok().map(Vec::len);
                 body = body
@@ -727,7 +852,7 @@ impl BoardView {
         let Some(s) = self.deps.board.read(cx).snapshot() else {
             return (0, 0, 0);
         };
-        let deploys = if self.deploys_note_text(s).is_some() {
+        let deploys = if !self.deploy_plan(s).rows {
             0
         } else {
             s.deploys
@@ -761,17 +886,43 @@ impl BoardView {
         }
     }
 
-    pub fn deploys_note(&self, cx: &App) -> Option<String> {
-        let s = self.deps.board.read(cx).snapshot()?;
-        self.deploys_note_text(s).map(str::to_string)
+    pub fn deploys_notes(&self, cx: &App) -> Vec<String> {
+        self.deps
+            .board
+            .read(cx)
+            .snapshot()
+            .map(|s| self.deploy_plan(s).notes)
+            .unwrap_or_default()
+    }
+
+    /// The history dots of deploy row `i`, oldest last.
+    pub fn deploy_history(&self, i: usize, cx: &App) -> Vec<&'static str> {
+        self.deps
+            .board
+            .read(cx)
+            .snapshot()
+            .and_then(|s| s.deploys.get(i))
+            .and_then(|d| d.runs.as_ref().ok())
+            .map(|runs| {
+                runs.iter()
+                    .skip(1)
+                    .take(HISTORY_DOTS)
+                    .map(|r| run_dot(r).0)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn header_text(&self, cx: &App) -> String {
         let h = self.header(cx);
-        match h.limited {
-            Some(l) => format!("{} · {l}", h.updated),
-            None => h.updated,
+        let mut text = h.updated;
+        if h.connecting {
+            text = format!("{text} · {CONNECTING}");
         }
+        if let Some(l) = h.limited {
+            text = format!("{text} · {l}");
+        }
+        text
     }
 
     pub fn refresh_enabled(&self, cx: &App) -> bool {
@@ -876,7 +1027,7 @@ mod tests {
 
         assert_eq!(view.read_with(cx, |v, cx| v.row_counts(cx)), (2, 1, 1));
         assert_eq!(view.read_with(cx, |v, cx| v.ci_chips(cx)), ["✗"]);
-        assert_eq!(view.read_with(cx, |v, cx| v.deploys_note(cx)), None);
+        assert!(view.read_with(cx, |v, cx| v.deploys_notes(cx)).is_empty());
         draw(cx);
         for selector in ["board-header", "waiting-0", "waiting-1", "pr-0", "deploy-0"] {
             assert!(cx.debug_bounds(selector).is_some(), "{selector}");
@@ -924,11 +1075,11 @@ mod tests {
         );
         // No watched repos.
         assert_eq!(
-            view.read_with(cx, |v, cx| v.deploys_note(cx)).as_deref(),
-            Some("Add repos to watch in Settings")
+            view.read_with(cx, |v, cx| v.deploys_notes(cx)),
+            ["Add repos to watch in Settings"]
         );
         draw(cx);
-        for selector in ["my-prs-error", "waiting-0", "waiting-1", "deploys-note"] {
+        for selector in ["my-prs-error", "waiting-0", "waiting-1", "deploys-note-0"] {
             assert!(cx.debug_bounds(selector).is_some(), "{selector}");
         }
         assert!(cx.debug_bounds("pr-0").is_none());
@@ -1065,10 +1216,9 @@ mod tests {
             "{header}"
         );
         assert!(!view.read_with(cx, |v, cx| v.refresh_enabled(cx)));
-        // Refresh does nothing while limited.
+        // Clicking Refresh while limited makes no GitHub call.
         let calls = s.gh.waiting_on_me_calls();
-        view.update(cx, |v, cx| v.refresh(cx));
-        cx.run_until_parked();
+        click_refresh(cx);
         assert_eq!(s.gh.waiting_on_me_calls(), calls);
 
         // Once the reset time passes, the next tick re-renders with Refresh enabled.
@@ -1084,9 +1234,224 @@ mod tests {
         assert!(!view
             .read_with(cx, |v, cx| v.header_text(cx))
             .contains("Rate limited"));
-        view.update(cx, |v, cx| v.refresh(cx));
-        cx.run_until_parked();
+        click_refresh(cx);
         assert_eq!(s.gh.waiting_on_me_calls(), calls + 1);
+    }
+
+    /// Clicks the drawn Refresh button.
+    fn click_refresh(cx: &mut VisualTestContext) {
+        draw(cx);
+        let at = center(cx, "board-refresh");
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn rate_limit_from_a_manual_refresh_holds_the_poll_loop(cx: &mut TestAppContext) {
+        let s = setup_with_github(cx);
+        s.gh.set_waiting_on_me(Ok(vec![item(1)]));
+        let (view, cx) = open_board(cx, &s);
+        refresh(&s, cx);
+        let reset = s.clock.now().timestamp() + SignedDuration::from_mins(10);
+        s.gh.set_waiting_on_me(Err(GhError::RateLimited {
+            reset_at: Some(reset),
+        }));
+        let calls = s.gh.waiting_on_me_calls();
+        click_refresh(cx);
+        assert_eq!(
+            s.gh.waiting_on_me_calls(),
+            calls + 1,
+            "the click asked GitHub"
+        );
+        assert!(view
+            .read_with(cx, |v, cx| v.header_text(cx))
+            .contains("Rate limited — next refresh 09:10"));
+
+        // One poll interval later the loop's refresh comes, still inside the limit: the
+        // engine makes no call and the board stays as it was.
+        s.gh.set_waiting_on_me(Ok(vec![]));
+        s.clock.advance(3.minutes());
+        cx.executor().advance_clock(Duration::from_secs(180));
+        refresh(&s, cx);
+        assert_eq!(s.gh.waiting_on_me_calls(), calls + 1);
+        assert_eq!(
+            s.gh.my_open_prs_calls(),
+            2,
+            "one per refresh that reached GitHub"
+        );
+        // Still the limited board from the click, not a new fetch.
+        let waiting = view.read_with(cx, |v, cx| v.section_error(BoardSection::Waiting, cx));
+        assert!(waiting.is_some_and(|e| e.contains("rate limit")));
+        assert!(!view.read_with(cx, |v, cx| v.refresh_enabled(cx)));
+    }
+
+    #[gpui::test]
+    async fn refresh_waits_while_connecting(cx: &mut TestAppContext) {
+        let s = setup_with_github(cx);
+        s.gh.set_waiting_on_me(Ok(vec![item(1)]));
+        // What startup does until `gh` answers.
+        s.deps.board.update(cx, |m, cx| m.set_connecting(true, cx));
+        let (view, cx) = open_board(cx, &s);
+        let header = view.read_with(cx, |v, cx| v.header_text(cx));
+        assert!(header.contains("Connecting to GitHub…"), "{header}");
+        assert!(!view.read_with(cx, |v, cx| v.refresh_enabled(cx)));
+        draw(cx);
+        assert!(cx.debug_bounds("board-connecting").is_some());
+        click_refresh(cx);
+        assert_eq!(s.gh.waiting_on_me_calls(), 0, "nothing while connecting");
+
+        s.deps.board.update(cx, |m, cx| m.set_connecting(false, cx));
+        assert!(view.read_with(cx, |v, cx| v.refresh_enabled(cx)));
+        assert!(!view
+            .read_with(cx, |v, cx| v.header_text(cx))
+            .contains("Connecting"));
+        click_refresh(cx);
+        assert_eq!(s.gh.waiting_on_me_calls(), 1);
+        assert_eq!(view.read_with(cx, |v, cx| v.row_counts(cx)), (1, 0, 0));
+    }
+
+    /// A source whose `waiting_on_me` waits for the test to open the gate, so a refresh can be
+    /// caught in flight.
+    struct Gated {
+        inner: Arc<daymark_github::FakeGitHub>,
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait::async_trait]
+    impl GitHubSource for Gated {
+        async fn waiting_on_me(&self) -> Result<Vec<WorkItem>, GhError> {
+            let _open = self.gate.acquire().await.expect("gate");
+            self.inner.waiting_on_me().await
+        }
+        async fn my_open_prs(&self) -> Result<Vec<PullRequest>, GhError> {
+            self.inner.my_open_prs().await
+        }
+        async fn merged_by_me_since(
+            &self,
+            since: jiff::Timestamp,
+        ) -> Result<Vec<daymark_core::github::MergedPr>, GhError> {
+            self.inner.merged_by_me_since(since).await
+        }
+        async fn workflow_runs(
+            &self,
+            repo: &RepoRef,
+            workflow_file: &str,
+            branch: Option<&str>,
+            limit: u8,
+        ) -> Result<Vec<WorkflowRun>, GhError> {
+            self.inner
+                .workflow_runs(repo, workflow_file, branch, limit)
+                .await
+        }
+    }
+
+    #[gpui::test]
+    async fn settings_save_refreshes_after_the_one_in_flight(cx: &mut TestAppContext) {
+        let s = setup_with_github(cx);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        s.deps.engine.set_github(Some(Arc::new(Gated {
+            inner: s.gh.clone(),
+            gate: gate.clone(),
+        })));
+        s.gh.set_workflow_runs(Ok(vec![run()]));
+        let (view, cx) = open_board(cx, &s);
+
+        // A refresh starts with nothing watched and stalls on GitHub.
+        s.deps.board.update(cx, |m, cx| drop(m.refresh(cx)));
+        cx.run_until_parked();
+        assert!(s.deps.board.read_with(cx, |m, _| m.refreshing()));
+        assert_eq!(s.gh.workflow_runs_calls(), 0);
+
+        // A settings save adds a watched repo; what the woken poll loop asks for.
+        watch_one(&s);
+        let mut after_save = s.deps.board.update(cx, |m, cx| m.refresh_after_current(cx));
+        gate.add_permits(10);
+        cx.run_until_parked();
+
+        // The stale refresh finished, then a fresh one ran with the new watched list.
+        assert_eq!(s.gh.waiting_on_me_calls(), 2);
+        assert_eq!(s.gh.workflow_runs_calls(), 1);
+        let seen = after_save.try_recv().expect("answered").expect("refreshed");
+        assert_eq!(seen.deploys.len(), 1);
+        assert_eq!(view.read_with(cx, |v, cx| v.row_counts(cx)).2, 1);
+        assert!(!s.deps.board.read_with(cx, |m, _| m.refreshing()));
+        draw(cx);
+        assert!(cx.debug_bounds("deploy-0").is_some());
+    }
+
+    fn run_of(id: u64, status: RunStatus, conclusion: Option<RunConclusion>) -> WorkflowRun {
+        WorkflowRun {
+            id,
+            status,
+            conclusion,
+            url: format!("https://github.com/owner/name/actions/runs/{id}"),
+            ..run()
+        }
+    }
+
+    #[gpui::test]
+    async fn deploy_row_shows_earlier_runs(cx: &mut TestAppContext) {
+        let s = setup_with_github(cx);
+        let done = RunStatus::Completed;
+        // Newest first, as GitHub lists them; five, the most the engine fetches.
+        s.gh.set_workflow_runs(Ok(vec![
+            run_of(5, done, Some(RunConclusion::Success)),
+            run_of(4, done, Some(RunConclusion::Failure)),
+            run_of(3, RunStatus::InProgress, None),
+            run_of(2, done, Some(RunConclusion::Success)),
+            run_of(1, done, Some(RunConclusion::Cancelled)),
+        ]));
+        watch_one(&s);
+        let (view, cx) = open_board(cx, &s);
+        refresh(&s, cx);
+        assert_eq!(view.read_with(cx, |v, cx| v.row_counts(cx)).2, 1);
+        assert_eq!(
+            view.read_with(cx, |v, cx| v.deploy_history(0, cx)),
+            ["✗", "●", "✓", "–"]
+        );
+        draw(cx);
+        assert!(cx.debug_bounds("deploy-0").is_some());
+        assert!(cx.debug_bounds("deploy-0-history").is_some());
+        // The row itself opens the latest run.
+        let at = center(cx, "deploy-0");
+        cx.simulate_click(at, Modifiers::none());
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://github.com/owner/name/actions/runs/5")
+        );
+    }
+
+    #[gpui::test]
+    async fn invalid_watched_repo_is_named(cx: &mut TestAppContext) {
+        let s = setup_with_github(cx);
+        s.gh.set_workflow_runs(Ok(vec![run()]));
+        let bad = WatchedRepo {
+            repo: "not-a-repo".into(),
+            workflows: vec!["deploy.yml".into()],
+            branch: None,
+        };
+        s.deps.settings.write().unwrap().watched = vec![bad.clone()];
+        let (view, cx) = open_board(cx, &s);
+        refresh(&s, cx);
+        // Not "No deploy runs yet" forever: the engine never fetches it.
+        assert_eq!(
+            view.read_with(cx, |v, cx| v.deploys_notes(cx)),
+            ["Invalid repo 'not-a-repo' in Settings"]
+        );
+        draw(cx);
+        assert!(cx.debug_bounds("deploys-note-0").is_some());
+
+        // Next to a good one, the good one still has its row.
+        watch_one(&s);
+        s.deps.settings.write().unwrap().watched.push(bad);
+        refresh(&s, cx);
+        assert_eq!(
+            view.read_with(cx, |v, cx| v.deploys_notes(cx)),
+            ["Invalid repo 'not-a-repo' in Settings"]
+        );
+        assert_eq!(view.read_with(cx, |v, cx| v.row_counts(cx)).2, 1);
+        draw(cx);
+        assert!(cx.debug_bounds("deploy-0").is_some());
     }
 
     #[gpui::test]

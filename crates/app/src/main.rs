@@ -20,7 +20,7 @@ mod window;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use daymark_core::{Clock, Settings, SystemClock};
 use daymark_github::{GitHubClient, GitHubSource, SystemRunner};
@@ -258,6 +258,8 @@ fn start_engine(cx: &mut App) {
             state.board.clone(),
         )
     };
+    // Until discovery answers, the Board says "Connecting to GitHub…" and Refresh waits.
+    board.update(cx, |m, cx| m.set_connecting(true, cx));
     cx.spawn(async move |cx: &mut AsyncApp| {
         // `gh` runs on the blocking pool, with a time limit, so a hung `gh` cannot hold back
         // the day tick. The engine's locks are only taken on the runtime, never on this (UI)
@@ -282,6 +284,8 @@ fn start_engine(cx: &mut App) {
             }
         }
 
+        cx.update(|cx| board.update(cx, |m, cx| m.set_connecting(false, cx)));
+
         // Ticks start after discovery, so a briefing built at startup can include merged PRs.
         let (tick_engine, tick_rt) = (engine.clone(), rt.clone());
         cx.spawn(async move |cx: &mut AsyncApp| loop {
@@ -302,6 +306,8 @@ fn start_engine(cx: &mut App) {
         })
         .detach();
 
+        // Set when a settings save ended the last wait.
+        let mut settings_changed = false;
         loop {
             let e = engine.clone();
             let connected = rt
@@ -313,26 +319,31 @@ fn start_engine(cx: &mut App) {
                 // wakes it too; it then finds GitHub still missing and waits again, quietly.
                 let wake = wake_board.clone();
                 let _ = rt.run(async move { wake.notified().await }).await;
+                settings_changed = false;
                 continue;
             }
             // Through the shared model, so the view, the badge and the tooltip see the result.
-            // A refresh already running (the Refresh button, "Try again") is shared, not repeated.
-            let pending = cx.update(|cx| board.update(cx, |m, cx| m.refresh(cx)));
+            // A refresh already running (the Refresh button, "Try again") is shared, not
+            // repeated, unless settings changed since it started: it may use the old watched
+            // list, so a new one runs after it. Inside a GitHub rate limit the engine makes no
+            // calls and hands back the cache, whoever asked.
+            let pending = cx.update(|cx| {
+                board.update(cx, |m, cx| {
+                    if settings_changed {
+                        m.refresh_after_current(cx)
+                    } else {
+                        m.refresh(cx)
+                    }
+                })
+            });
             let refreshed = pending
                 .await
                 .unwrap_or_else(|_| Err("the board refresh was dropped".to_string()));
-            let mut hold_until = None;
             let wait = match refreshed {
                 Ok(snapshot) => {
                     let e = engine.clone();
-                    let timing = rt
-                        .run(async move { (e.next_refresh_in(&snapshot), e.backoff_left(&snapshot)) })
-                        .await;
-                    match timing {
-                        Ok((wait, hold)) => {
-                            hold_until = Some(Instant::now() + hold);
-                            Some(wait)
-                        }
+                    match rt.run(async move { e.next_refresh_in(&snapshot) }).await {
+                        Ok(wait) => Some(wait),
                         Err(e) => {
                             tracing::error!("board refresh timing: {e}");
                             None
@@ -349,21 +360,11 @@ fn start_engine(cx: &mut App) {
             });
             tracing::info!("next board refresh in {} s", wait.as_secs());
             // A settings save wakes this early, so a new poll interval or watched repo takes
-            // effect now; a GitHub rate limit still holds the next call back.
-            let woken = rt
+            // effect now (within a rate limit, once it ends: the engine holds the calls back).
+            settings_changed = rt
                 .run(wait_or_wake(wait, wake_board.clone()))
                 .await
                 .unwrap_or(false);
-            let hold = hold_until.map_or(Duration::ZERO, |t| {
-                t.saturating_duration_since(Instant::now())
-            });
-            if woken && !hold.is_zero() {
-                tracing::info!(
-                    "settings changed; GitHub asked to wait {} s",
-                    hold.as_secs()
-                );
-                cx.background_executor().timer(hold).await;
-            }
         }
     })
     .detach();
