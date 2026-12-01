@@ -155,6 +155,7 @@ fn main() {
     };
 
     gpui_platform::application()
+        .with_assets(gpui_kit_assets::AllAssets)
         // The Windows default quits when the last window closes; the app lives in the tray.
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
