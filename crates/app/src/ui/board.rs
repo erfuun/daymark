@@ -16,17 +16,20 @@ use daymark_core::github::{
 };
 use daymark_core::BoardSnapshot;
 use gpui::{
-    div, prelude::*, px, AnyElement, App, Context, Entity, SharedString, Stateful, Subscription,
-    Task, Window,
+    div, prelude::*, px, AnyElement, App, Context, Entity, Hsla, SharedString, Stateful,
+    Subscription, Task, Window,
 };
 use gpui_component::button::Button;
-use gpui_component::tag::Tag;
-use gpui_component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _};
+use gpui_component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _};
+use gpui_kit_assets::IconName;
 use jiff::Timestamp;
 use tokio::sync::oneshot;
 
 use super::gh_setup::GhSetup;
-use super::{is_web_link, UiDeps};
+use super::primitives::{
+    callout_banner, empty_state, section_header, status_dot, status_pill, view_header,
+};
+use super::{is_web_link, palette, UiDeps, UiPalette};
 use crate::engine::Engine;
 use crate::runtime::Rt;
 
@@ -252,15 +255,18 @@ enum Tone {
     Plain,
 }
 
-fn chip(text: impl Into<SharedString>, tone: Tone) -> Tag {
+fn tone_dot_color(tone: Tone, p: &UiPalette) -> Hsla {
     match tone {
-        Tone::Good => Tag::success(),
-        Tone::Bad => Tag::danger(),
-        Tone::Busy => Tag::warning(),
-        Tone::Plain => Tag::secondary(),
+        Tone::Good => p.success,
+        Tone::Bad => p.danger,
+        Tone::Busy => p.warning,
+        Tone::Plain => p.muted,
     }
-    .small()
-    .child(text.into())
+}
+
+fn chip(text: impl Into<SharedString>, tone: Tone, cx: &App) -> gpui::Div {
+    let p = palette(cx);
+    status_pill(text, tone_dot_color(tone, &p), cx).flex_shrink_0()
 }
 
 fn ci_chip(ci: CiState) -> (&'static str, Tone) {
@@ -485,28 +491,45 @@ impl BoardView {
         url: String,
         cx: &mut Context<Self>,
     ) -> Stateful<gpui::Div> {
-        let muted = cx.theme().muted_foreground;
-        let hover = cx.theme().list_hover;
+        let p = palette(cx);
+        let mono = cx.theme().mono_font_family.clone();
         h_flex()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector)
             .w_full()
-            .gap_2()
-            .px_2()
-            .py_1()
+            .min_h(px(34.))
+            .items_center()
+            .gap_2p5()
+            .px_2p5()
+            .py_1p5()
             .rounded_md()
             .cursor_pointer()
-            .hover(move |s| s.bg(hover))
+            .hover(move |s| s.bg(p.hover))
             .child(
                 div()
                     .flex_none()
-                    .text_sm()
-                    .text_color(muted)
+                    .font_family(mono)
+                    .text_size(px(12.))
+                    .text_color(p.muted)
                     .child(reference),
             )
-            .child(div().flex_1().min_w_0().truncate().child(title))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.5))
+                    .text_color(p.text)
+                    .child(title),
+            )
             .children(chips)
-            .child(div().flex_none().text_xs().text_color(muted).child(when))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(12.))
+                    .text_color(p.muted)
+                    .child(when),
+            )
             .on_click(cx.listener(move |this, _, _, cx| this.open(&url, cx)))
     }
 
@@ -517,18 +540,18 @@ impl BoardView {
         now: Timestamp,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
+        let p = palette(cx);
         let mut chips = vec![div()
             .flex_none()
-            .text_sm()
-            .text_color(muted)
+            .text_size(px(12.))
+            .text_color(p.muted)
             .child(format!("@{}", item.author))
             .into_any_element()];
         if item.kind == ItemKind::Issue {
-            chips.push(chip("Issue", Tone::Plain).into_any_element());
+            chips.push(chip("Issue", Tone::Plain, cx).into_any_element());
         }
         if item.reason == WaitReason::Assigned {
-            chips.push(chip("Assigned", Tone::Plain).into_any_element());
+            chips.push(chip("Assigned", Tone::Plain, cx).into_any_element());
         }
         self.row(
             format!("waiting-{i}"),
@@ -550,15 +573,15 @@ impl BoardView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (ci, tone) = ci_chip(pr.ci);
-        let mut chips = vec![chip(ci, tone).into_any_element()];
+        let mut chips = vec![chip(ci, tone, cx).into_any_element()];
         if let Some((review, tone)) = review_chip(pr.review) {
-            chips.push(chip(review, tone).into_any_element());
+            chips.push(chip(review, tone, cx).into_any_element());
         }
         if pr.draft {
-            chips.push(chip("Draft", Tone::Plain).into_any_element());
+            chips.push(chip("Draft", Tone::Plain, cx).into_any_element());
         }
         if pr.mergeable == Some(false) {
-            chips.push(chip("Conflicts", Tone::Busy).into_any_element());
+            chips.push(chip("Conflicts", Tone::Busy, cx).into_any_element());
         }
         self.row(
             format!("pr-{i}"),
@@ -579,51 +602,51 @@ impl BoardView {
         now: Timestamp,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let danger = cx.theme().danger;
-        let muted = cx.theme().muted_foreground;
+        let p = palette(cx);
+        let mono = cx.theme().mono_font_family.clone();
         let label = format!("{} · {}", deploy.repo, deploy.workflow);
         match &deploy.runs {
-            Err(e) => div()
+            Err(e) => callout_banner(format!("{label}: {e}"), p.danger, cx)
                 .debug_selector(move || format!("deploy-error-{i}"))
-                .px_2()
-                .text_sm()
-                .text_color(danger)
-                .child(format!("{label}: {e}"))
                 .into_any_element(),
             Ok(runs) => match runs.first() {
                 None => div()
-                    .px_2()
-                    .text_sm()
-                    .text_color(muted)
+                    .px_2p5()
+                    .py_1p5()
+                    .text_size(px(12.5))
+                    .text_color(p.muted)
                     .child(format!("{label}: no runs yet"))
                     .into_any_element(),
                 Some(run) => {
                     let (text, tone) = run_chip(run);
-                    let dot_color = |tone| match tone {
-                        Tone::Good => cx.theme().success,
-                        Tone::Bad => cx.theme().danger,
-                        Tone::Busy => cx.theme().warning,
-                        Tone::Plain => muted,
-                    };
                     // The runs come newest first: the row is the latest, the dots the ones before.
                     let history = h_flex()
                         .debug_selector(move || format!("deploy-{i}-history"))
                         .flex_none()
+                        .items_center()
                         .gap_1()
-                        .text_xs()
-                        .children(runs.iter().skip(1).take(HISTORY_DOTS).map(|r| {
-                            let (mark, tone) = run_dot(r);
-                            div().text_color(dot_color(tone)).child(mark)
-                        }));
+                        .children(runs.iter().skip(1).take(HISTORY_DOTS).enumerate().map(
+                            |(j, r)| {
+                                let (_, tone) = run_dot(r);
+                                status_dot(tone_dot_color(tone, &p))
+                                    .debug_selector(move || format!("deploy-{i}-dot-{j}"))
+                            },
+                        ));
+                    let branch_pill = div()
+                        .flex_none()
+                        .px_1p5()
+                        .py(px(1.))
+                        .rounded_sm()
+                        .bg(p.hover)
+                        .font_family(mono)
+                        .text_size(px(11.5))
+                        .text_color(p.muted)
+                        .child(run.branch.clone())
+                        .into_any_element();
                     let chips = vec![
-                        chip(text, tone).into_any_element(),
+                        chip(text, tone, cx).into_any_element(),
                         history.into_any_element(),
-                        div()
-                            .flex_none()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(run.branch.clone())
-                            .into_any_element(),
+                        branch_pill,
                     ];
                     self.row(
                         format!("deploy-{i}"),
@@ -641,86 +664,82 @@ impl BoardView {
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
         let header = self.header(cx);
-        let muted = cx.theme().muted_foreground;
-        let warning = cx.theme().warning;
         let can_refresh = header.can_refresh();
-        h_flex()
-            .debug_selector(|| "board-header".into())
-            .gap_3()
+        let right = h_flex()
             .items_center()
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Board"),
-            )
-            .child(div().text_sm().text_color(muted).child(header.updated))
+            .gap_2()
             .when(header.connecting, |row| {
                 row.child(
-                    div()
+                    h_flex()
                         .debug_selector(|| "board-connecting".into())
-                        .text_sm()
-                        .text_color(muted)
-                        .child(CONNECTING),
+                        .items_center()
+                        .gap_1p5()
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_sm()
+                        .bg(p.hover)
+                        .child(status_dot(p.muted))
+                        .child(div().text_size(px(12.)).text_color(p.muted).child(CONNECTING)),
                 )
             })
-            .children(
-                header
-                    .limited
-                    .map(|l| div().text_sm().text_color(warning).child(l)),
-            )
-            .child(div().flex_1())
+            .children(header.limited.map(|l| {
+                status_pill(l, p.warning, cx)
+                    .border_color(p.warning.alpha(0.35))
+                    .bg(p.warning.alpha(0.10))
+            }))
             .child(
                 div().debug_selector(|| "board-refresh".into()).child(
                     Button::new("board-refresh")
+                        .outline()
+                        .small()
+                        .icon(Icon::new(IconName::RefreshCw).size(px(13.)))
                         .label("Refresh")
                         .loading(header.refreshing)
                         .disabled(!can_refresh)
                         .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                 ),
             )
+            .into_any_element();
+
+        view_header("Board", header.updated, Some(right), cx)
+            .debug_selector(|| "board-header".into())
     }
 
     fn render_board(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let danger = cx.theme().danger;
-        let muted = cx.theme().muted_foreground;
+        let p = palette(cx);
         let model = self.deps.board.read(cx);
         let store_error = model.error.clone();
         let snapshot = model.snapshot().cloned();
         let now = self.deps.clock.now().timestamp();
-        let note = |text: String, selector: &'static str| {
-            div()
-                .debug_selector(move || selector.to_string())
-                .px_2()
-                .text_sm()
-                .text_color(muted)
-                .child(text)
-        };
-        let error = |text: String, selector: &'static str| {
-            div()
-                .debug_selector(move || selector.to_string())
-                .px_2()
-                .text_sm()
-                .text_color(danger)
-                .child(text)
-        };
 
-        let mut body = v_flex().gap_4();
+        let mut body = v_flex().gap_5();
         match &snapshot {
             None => {
-                body = body.child(note(
-                    "The board loads on the first refresh.".to_string(),
-                    "board-empty",
-                ));
+                body = body.child(
+                    empty_state(
+                        IconName::GitPullRequest,
+                        "No board data yet",
+                        Some("The board loads on the first refresh.".into()),
+                        cx,
+                    )
+                    .debug_selector(|| "board-empty".into()),
+                );
             }
             Some(snapshot) => {
                 let waiting = match &snapshot.waiting {
-                    Err(e) => vec![error(e.clone(), "waiting-error").into_any_element()],
-                    Ok(items) if items.is_empty() => {
-                        vec![note("Nothing waiting on you.".into(), "waiting-empty")
-                            .into_any_element()]
-                    }
+                    Err(e) => vec![callout_banner(e.clone(), p.danger, cx)
+                        .debug_selector(|| "waiting-error".into())
+                        .into_any_element()],
+                    Ok(items) if items.is_empty() => vec![empty_state(
+                        IconName::GitPullRequest,
+                        "Nothing waiting on you.",
+                        None,
+                        cx,
+                    )
+                    .debug_selector(|| "waiting-empty".into())
+                    .into_any_element()],
                     Ok(items) => items
                         .iter()
                         .enumerate()
@@ -728,10 +747,17 @@ impl BoardView {
                         .collect(),
                 };
                 let mine = match &snapshot.my_prs {
-                    Err(e) => vec![error(e.clone(), "my-prs-error").into_any_element()],
-                    Ok(prs) if prs.is_empty() => {
-                        vec![note("No open PRs.".into(), "my-prs-empty").into_any_element()]
-                    }
+                    Err(e) => vec![callout_banner(e.clone(), p.danger, cx)
+                        .debug_selector(|| "my-prs-error".into())
+                        .into_any_element()],
+                    Ok(prs) if prs.is_empty() => vec![empty_state(
+                        IconName::GitPullRequest,
+                        "No open PRs.",
+                        None,
+                        cx,
+                    )
+                    .debug_selector(|| "my-prs-empty".into())
+                    .into_any_element()],
                     Ok(prs) => prs
                         .iter()
                         .enumerate()
@@ -746,9 +772,10 @@ impl BoardView {
                     .map(|(i, text)| {
                         div()
                             .debug_selector(move || format!("deploys-note-{i}"))
-                            .px_2()
-                            .text_sm()
-                            .text_color(muted)
+                            .px_2p5()
+                            .py_1p5()
+                            .text_size(px(12.5))
+                            .text_color(p.muted)
                             .child(text)
                             .into_any_element()
                     })
@@ -772,19 +799,13 @@ impl BoardView {
         }
 
         v_flex()
-            .gap_4()
+            .gap_3()
             .child(self.render_header(cx))
             .children(store_error.map(|e| {
-                error(
-                    format!("Could not refresh the board: {e}"),
-                    "board-store-error",
-                )
+                callout_banner(format!("Could not refresh the board: {e}"), p.danger, cx)
+                    .debug_selector(|| "board-store-error".into())
             }))
-            .children(
-                self.note
-                    .clone()
-                    .map(|n| div().text_sm().text_color(danger).child(n)),
-            )
+            .children(self.note.clone().map(|n| callout_banner(n, p.danger, cx)))
             .child(body)
     }
 }
@@ -796,25 +817,10 @@ fn section(
     rows: Vec<AnyElement>,
     cx: &App,
 ) -> impl IntoElement {
-    let muted = cx.theme().muted_foreground;
     v_flex()
-        .gap_1()
-        .child(
-            h_flex()
-                .gap_2()
-                .items_baseline()
-                .pb_1()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(title),
-                )
-                .children(count.map(|n| div().text_xs().text_color(muted).child(n.to_string()))),
-        )
-        .children(rows)
+        .gap_1p5()
+        .child(section_header(title, count, cx))
+        .child(v_flex().gap_0p5().children(rows))
 }
 
 impl Render for BoardView {
@@ -1538,5 +1544,61 @@ mod tests {
         );
         assert_eq!(tray_tooltip(false, None), "Daymark — GitHub not connected");
         assert_eq!(board_badge(false, Some(&full)), None);
+    }
+
+    #[gpui::test]
+    async fn board_renders_narrow_long_pr_title_with_status_pills_and_history_dots(
+        cx: &mut TestAppContext,
+    ) {
+        let s = setup_with_github(cx);
+        s.gh.set_waiting_on_me(Ok(vec![item(1)]));
+        let mut long_pr = pr(3, CiState::Failing);
+        long_pr.title = "A".repeat(160);
+        long_pr.review = ReviewState::ChangesRequested;
+        long_pr.mergeable = Some(false);
+        s.gh.set_my_open_prs(Ok(vec![long_pr]));
+        let done = RunStatus::Completed;
+        s.gh.set_workflow_runs(Ok(vec![
+            run_of(5, done, Some(RunConclusion::Success)),
+            run_of(4, done, Some(RunConclusion::Failure)),
+            run_of(3, RunStatus::InProgress, None),
+            run_of(2, done, Some(RunConclusion::Success)),
+            run_of(1, done, Some(RunConclusion::Cancelled)),
+        ]));
+        watch_one(&s);
+
+        let deps = s.deps.clone();
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let out = slot.clone();
+        let handle = cx.open_window(gpui::size(px(760.), px(520.)), move |window, cx| {
+            let view = cx.new(|cx| BoardView::new(deps, window, cx));
+            *out.borrow_mut() = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("view built");
+        let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+        vcx.run_until_parked();
+
+        refresh(&s, &mut vcx);
+        draw(&mut vcx);
+
+        for selector in [
+            "board-header",
+            "board-refresh",
+            "waiting-0",
+            "pr-0",
+            "deploy-0",
+            "deploy-0-history",
+            "deploy-0-dot-0",
+            "deploy-0-dot-1",
+            "deploy-0-dot-2",
+            "deploy-0-dot-3",
+        ] {
+            assert!(vcx.debug_bounds(selector).is_some(), "{selector}");
+        }
+        let pr_bounds = vcx.debug_bounds("pr-0").expect("pr-0");
+        assert!(pr_bounds.size.width > px(0.));
+        assert!(pr_bounds.right() <= px(760.));
+        assert_eq!(view.read_with(&vcx, |v, cx| v.ci_chips(cx)), ["✗"]);
     }
 }
