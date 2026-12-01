@@ -27,7 +27,7 @@ use gpui::{
     div, prelude::*, px, size, App, AsyncApp, Bounds, Entity, Global, QuitMode, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
 };
-use gpui_component::{button::Button, v_flex, Root};
+use gpui_component::{button::Button, v_flex, Root, TitleBar};
 
 use crate::engine::Engine;
 use crate::paths::AppPaths;
@@ -469,12 +469,9 @@ fn show_main(cx: &mut App) {
     }
     let bounds = Bounds::centered(None, size(px(960.), px(680.)), cx);
     let options = WindowOptions {
-        titlebar: Some(TitlebarOptions {
-            title: Some(APP_TITLE.into()),
-            ..Default::default()
-        }),
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        ..Default::default()
+        window_min_size: Some(size(px(760.), px(520.))),
+        ..TitleBar::window_options()
     };
     let deps = ui_deps(cx);
     let mut main_view = None;
