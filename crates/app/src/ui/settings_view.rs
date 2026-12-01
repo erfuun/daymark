@@ -14,13 +14,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use daymark_core::{Settings, WatchedRepo};
-use gpui::{div, prelude::*, Context, Entity, SharedString, Subscription, Window};
+use gpui::{div, prelude::*, px, Context, Entity, FontWeight, SharedString, Subscription, Window};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::switch::Switch;
-use gpui_component::{h_flex, v_flex, ActiveTheme as _, Disableable as _};
+use gpui_component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _};
 
-use super::UiDeps;
+use super::primitives::{callout_banner, hairline, section_header, view_header};
+use super::{palette, UiDeps};
 use crate::settings_file::{backup_settings, save_settings};
 use crate::shell::HOTKEY_BUSY;
 
@@ -332,15 +333,21 @@ impl SettingsView {
         hint: Option<(SharedString, bool)>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let (muted, danger) = (cx.theme().muted_foreground, cx.theme().danger);
+        let p = palette(cx);
         v_flex()
-            .gap_1()
-            .child(div().text_sm().child(label))
-            .child(div().max_w(gpui::px(320.)).child(Input::new(input)))
+            .gap_1p5()
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text)
+                    .child(label),
+            )
+            .child(div().max_w(px(320.)).child(Input::new(input)))
             .children(hint.map(|(text, is_error)| {
                 div()
-                    .text_xs()
-                    .text_color(if is_error { danger } else { muted })
+                    .text_size(px(12.))
+                    .text_color(if is_error { p.danger } else { p.muted })
                     .child(text)
             }))
     }
@@ -358,8 +365,8 @@ impl SettingsView {
 impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let problems = self.deps.problems.read(cx).clone();
-        let theme = cx.theme();
-        let (muted, danger, success) = (theme.muted_foreground, theme.danger, theme.success);
+        let p = palette(cx);
+        let mono = cx.theme().mono_font_family.clone();
         let hotkey_hint = self.hotkey_hint(&problems);
         div()
             .id("settings-scroll")
@@ -367,82 +374,120 @@ impl Render for SettingsView {
             .overflow_y_scroll()
             .child(
                 v_flex()
-                    .max_w(gpui::px(760.))
+                    .max_w(px(720.))
                     .p_6()
-                    .gap_4()
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Settings"),
-                    )
-                    .children(problems.settings.as_ref().map(|e| {
-                        div().text_sm().text_color(danger).child(format!(
-                            "settings.toml was not used: {e}. Daymark is running on the defaults. \
-                             Saving here first copies your file to settings.toml.bak."
-                        ))
-                    }))
-                    .children(problems.github.as_ref().map(|e| {
-                        div()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(format!("GitHub is not connected: {e}"))
-                    }))
-                    .children(problems.logging.as_ref().map(|e| {
-                        div()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(format!("Logging is off: {e}"))
-                    }))
-                    .child(self.render_field(
-                        "Quick-capture hotkey",
-                        &self.hotkey,
-                        Some(hotkey_hint),
-                        cx,
-                    ))
-                    .child(self.render_field(
-                        "Day starts at (hour, 0-23)",
-                        &self.day_start,
-                        Some(("Tasks roll over to the new day at this hour.".into(), false)),
-                        cx,
-                    ))
-                    .child(self.render_field(
-                        "GitHub poll interval (seconds, at least 60)",
-                        &self.poll,
+                    .gap_5()
+                    .child(view_header(
+                        "Settings",
+                        "Preferences and GitHub watch list",
                         None,
                         cx,
                     ))
+                    .children(problems.settings.as_ref().map(|e| {
+                        callout_banner(
+                            format!(
+                                "settings.toml was not used: {e}. Daymark is running on the \
+                                 defaults. Saving here first copies your file to settings.toml.bak."
+                            ),
+                            p.danger,
+                            cx,
+                        )
+                        .debug_selector(|| "settings-problem-banner".into())
+                    }))
+                    .children(problems.github.as_ref().map(|e| {
+                        callout_banner(format!("GitHub is not connected: {e}"), p.warning, cx)
+                    }))
+                    .children(problems.logging.as_ref().map(|e| {
+                        callout_banner(format!("Logging is off: {e}"), p.muted, cx)
+                    }))
                     .child(
                         v_flex()
-                            .gap_1()
-                            .child(div().text_sm().child("Watched repositories"))
-                            .child(Textarea::new(&self.watched))
-                            .child(div().text_xs().text_color(muted).child(
-                                "One per line: owner/name, optionally @branch and \
-                                 : workflow files (for example acme/api@main: ci.yml).",
+                            .gap_3()
+                            .child(section_header("General", None, cx))
+                            .child(self.render_field(
+                                "Day starts at (hour, 0-23)",
+                                &self.day_start,
+                                Some((
+                                    "Tasks roll over to the new day at this hour.".into(),
+                                    false,
+                                )),
+                                cx,
+                            ))
+                            .child(
+                                Switch::new("autostart")
+                                    .checked(self.autostart)
+                                    .label("Start with Windows")
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.autostart = *checked;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(hairline(cx))
+                    .child(
+                        v_flex()
+                            .gap_3()
+                            .child(section_header("Quick Capture", None, cx))
+                            .child(self.render_field(
+                                "Quick-capture hotkey",
+                                &self.hotkey,
+                                Some(hotkey_hint),
+                                cx,
                             )),
                     )
+                    .child(hairline(cx))
                     .child(
-                        Switch::new("autostart")
-                            .checked(self.autostart)
-                            .label("Start with Windows")
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.autostart = *checked;
-                                cx.notify();
-                            })),
+                        v_flex()
+                            .gap_3()
+                            .child(section_header("GitHub", None, cx))
+                            .child(self.render_field(
+                                "GitHub poll interval (seconds, at least 60)",
+                                &self.poll,
+                                None,
+                                cx,
+                            ))
+                            .child(
+                                v_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text)
+                                            .child("Watched repositories"),
+                                    )
+                                    .child(
+                                        div().font_family(mono).child(Textarea::new(&self.watched)),
+                                    )
+                                    .child(
+                                        div().text_size(px(12.)).text_color(p.muted).child(
+                                            "One per line: owner/name, optionally @branch and \
+                                             : workflow files (for example acme/api@main: ci.yml).",
+                                        ),
+                                    ),
+                            ),
                     )
                     .child(
-                        h_flex().gap_3().child(
+                        h_flex().pt_1().gap_3().items_center().child(
                             Button::new("save-settings")
                                 .label(if self.saving { "Saving..." } else { "Save" })
                                 .primary()
+                                .small()
                                 .disabled(self.saving)
-                                .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.save(window, cx)),
+                                ),
                         ),
                     )
                     .children(self.notes.iter().map(|note| match note {
-                        Note::Info(text) => div().text_sm().text_color(success).child(text.clone()),
-                        Note::Error(text) => div().text_sm().text_color(danger).child(text.clone()),
+                        Note::Info(text) => div()
+                            .text_size(px(13.))
+                            .text_color(p.success)
+                            .child(text.clone()),
+                        Note::Error(text) => div()
+                            .text_size(px(13.))
+                            .text_color(p.danger)
+                            .child(text.clone()),
                     })),
             )
     }
@@ -491,7 +536,7 @@ mod tests {
 
     use super::*;
     use crate::settings_file::load_settings;
-    use crate::ui::test_support::{open, setup};
+    use crate::ui::test_support::{draw, open, setup};
 
     fn set(input: &Entity<InputState>, value: &str, cx: &mut gpui::VisualTestContext) {
         let value = value.to_string();
@@ -699,5 +744,23 @@ mod tests {
         cx.update(|window, cx| view.update(cx, |v, cx| v.save(window, cx)));
         cx.run_until_parked();
         assert!(woken());
+    }
+
+    #[gpui::test]
+    async fn settings_renders_grouped_sections_and_problem_callouts(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        cx.update(|cx| {
+            s.deps
+                .problems
+                .update(cx, |p, _| p.settings = Some("bad toml".into()));
+        });
+        let deps = s.deps.clone();
+        let (view, cx) = open(cx, move |window, cx| SettingsView::new(deps, window, cx));
+        draw(cx);
+
+        assert!(cx.debug_bounds("settings-problem-banner").is_some());
+        let (hint, is_error) = view.read_with(cx, |v, cx| v.hotkey_hint(v.deps.problems.read(cx)));
+        assert_eq!(hint, "Active: Ctrl+Alt+Space");
+        assert!(!is_error);
     }
 }
