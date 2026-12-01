@@ -273,7 +273,7 @@ fn ci_chip(ci: CiState) -> (&'static str, Tone) {
     match ci {
         CiState::Passing => ("✓", Tone::Good),
         CiState::Failing => ("✗", Tone::Bad),
-        CiState::Running => ("● running", Tone::Busy),
+        CiState::Running => ("Running", Tone::Busy),
         CiState::None => ("–", Tone::Plain),
     }
 }
@@ -290,7 +290,7 @@ fn review_chip(review: ReviewState) -> Option<(&'static str, Tone)> {
 fn run_chip(run: &WorkflowRun) -> (String, Tone) {
     let (text, tone) = match (run.status, &run.conclusion) {
         (RunStatus::Queued, _) => ("Queued", Tone::Plain),
-        (RunStatus::InProgress, _) => ("● running", Tone::Busy),
+        (RunStatus::InProgress, _) => ("Running", Tone::Busy),
         (RunStatus::Completed, Some(RunConclusion::Success)) => ("✓", Tone::Good),
         (RunStatus::Completed, Some(RunConclusion::Failure)) => ("✗", Tone::Bad),
         (RunStatus::Completed, Some(RunConclusion::Cancelled)) => ("Cancelled", Tone::Plain),
@@ -1600,5 +1600,12 @@ mod tests {
         assert!(pr_bounds.size.width > px(0.));
         assert!(pr_bounds.right() <= px(760.));
         assert_eq!(view.read_with(&vcx, |v, cx| v.ci_chips(cx)), ["✗"]);
+    }
+
+    #[test]
+    fn running_chips_do_not_prefix_text_bullet() {
+        assert_eq!(ci_chip(CiState::Running), ("Running", Tone::Busy));
+        let in_progress = run_of(9, RunStatus::InProgress, None);
+        assert_eq!(run_chip(&in_progress), ("Running".to_string(), Tone::Busy));
     }
 }

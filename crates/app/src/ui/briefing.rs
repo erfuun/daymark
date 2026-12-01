@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use daymark_core::{briefing_markdown, Briefing};
 use gpui::{
-    div, prelude::*, px, rgb, ClipboardItem, Context, EventEmitter, FontWeight, SharedString, Task,
+    div, prelude::*, px, ClipboardItem, Context, EventEmitter, FontWeight, SharedString, Task,
     Window,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -479,10 +479,11 @@ impl BriefingView {
                                 .h(px(14.))
                                 .rounded_full()
                                 .flex_shrink_0()
-                                .when(selected, |bar| bar.bg(rgb(0xFE8604))),
+                                .when(selected, |bar| bar.bg(p.accent)),
                         )
                         .child(
                             div()
+                                .min_w_0()
                                 .truncate()
                                 .child(day.strftime("%a %-d %b %Y").to_string()),
                         )
@@ -542,6 +543,7 @@ impl BriefingView {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(13.))
                                     .text_color(p.muted)
                                     .truncate()
@@ -593,8 +595,8 @@ impl BriefingView {
             .children(sections(briefing).into_iter().map(|part| {
                 let title = part.title;
                 let bullet_color = match title {
-                    "Done" | "Merged" => rgb(0x22C55E),
-                    _ => rgb(0xFE8604),
+                    "Done" | "Merged" => p.success,
+                    _ => p.accent,
                 };
                 let body = match part.body {
                     Body::Lines(lines) => v_flex()
@@ -603,16 +605,24 @@ impl BriefingView {
                             let selector = format!("{title}: {line}");
                             h_flex()
                                 .debug_selector(move || selector)
-                                .items_center()
+                                .items_start()
                                 .gap_2p5()
                                 .child(
                                     div()
+                                        .mt(px(7.))
                                         .size(px(5.))
                                         .rounded_full()
                                         .bg(bullet_color)
                                         .flex_shrink_0(),
                                 )
-                                .child(div().text_size(px(13.5)).text_color(p.text).child(line))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(13.5))
+                                        .text_color(p.text)
+                                        .child(line),
+                                )
                         }))
                         .into_any_element(),
                     Body::Empty => div()

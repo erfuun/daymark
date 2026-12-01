@@ -160,8 +160,11 @@ fn render_step_line(line: String, mono: &SharedString, p: &UiPalette) -> gpui::A
     const COMMANDS: [&str; 3] = ["winget install GitHub.cli", "gh auth login", "gh auth status"];
     for cmd in COMMANDS {
         if let Some(pos) = line.find(cmd) {
-            let before = line[..pos].trim_end_matches('`').to_string();
-            let after = line[pos + cmd.len()..].trim_start_matches('`').to_string();
+            let before = line[..pos].trim_end_matches('`').trim_end().to_string();
+            let after = line[pos + cmd.len()..]
+                .trim_start_matches('`')
+                .trim_start()
+                .to_string();
             return h_flex()
                 .flex_wrap()
                 .items_center()

@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use daymark_core::Briefing;
-use gpui::{div, prelude::*, px, rgb, Context, Entity, FontWeight, Subscription, Window};
+use gpui::{div, prelude::*, px, Context, Entity, FontWeight, Subscription, Window};
 use gpui_component::sidebar::{Sidebar, SidebarItem, SidebarMenu, SidebarMenuItem};
 use gpui_component::{h_flex, v_flex, Icon, TitleBar};
 use gpui_kit_assets::IconName;
@@ -242,7 +242,7 @@ fn nav_item(
     p: &UiPalette,
     cx: &mut Context<MainWindow>,
 ) -> SidebarMenuItem {
-    let icon_color = if active { rgb(0xFE8604).into() } else { p.muted };
+    let icon_color = if active { p.accent } else { p.muted };
     SidebarMenuItem::new(section.label())
         .icon(Icon::new(section.icon()).size(px(14.)).text_color(icon_color))
         .active(active)
@@ -280,12 +280,13 @@ impl Render for MainWindow {
         });
         let settings_item = nav_item(Section::Settings, self.section == Section::Settings, &p, cx);
         let settings_item = if attention {
-            settings_item.suffix(|_, _| {
+            settings_item.suffix(|_, cx| {
+                let p = palette(cx);
                 div()
                     .debug_selector(|| "settings-attention".into())
                     .size(px(6.))
                     .rounded_full()
-                    .bg(rgb(0xFE8604))
+                    .bg(p.accent)
                     .flex_shrink_0()
             })
         } else {
@@ -313,7 +314,7 @@ impl Render for MainWindow {
                                 .child(
                                     Icon::new(IconName::Sunrise)
                                         .size(px(14.))
-                                        .text_color(rgb(0xFE8604)),
+                                        .text_color(p.accent),
                                 )
                                 .child(
                                     div()

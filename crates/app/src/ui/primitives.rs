@@ -1,7 +1,7 @@
 //! Shared Linear-inspired layout primitives built on [`UiPalette`](super::UiPalette).
 
 use gpui::{div, prelude::*, px, AnyElement, App, Div, FontWeight, Hsla, SharedString};
-use gpui_component::{h_flex, v_flex, Icon};
+use gpui_component::{h_flex, v_flex, ActiveTheme as _, Icon};
 
 use super::palette;
 
@@ -43,6 +43,7 @@ pub(crate) fn view_header(
                 .when(!subtitle.is_empty(), |this| {
                     this.child(
                         div()
+                            .min_w_0()
                             .text_size(px(13.))
                             .text_color(p.muted)
                             .truncate()
@@ -50,7 +51,25 @@ pub(crate) fn view_header(
                     )
                 }),
         )
-        .when_some(right, |this, el| this.child(el))
+        .when_some(right, |this, el| {
+            this.child(div().flex_shrink_0().child(el))
+        })
+}
+
+/// Compact monospace numeric badge for section and group counts.
+pub(crate) fn count_pill(n: usize, cx: &App) -> Div {
+    let p = palette(cx);
+    let mono = cx.theme().mono_font_family.clone();
+
+    div()
+        .px_1p5()
+        .py(px(1.))
+        .rounded_sm()
+        .bg(p.hover)
+        .font_family(mono)
+        .text_size(px(11.))
+        .text_color(p.muted)
+        .child(n.to_string())
 }
 
 /// Section header with a `12px` medium muted label, optional count pill, and `1px` bottom hairline.
@@ -71,18 +90,7 @@ pub(crate) fn section_header(title: &'static str, count: Option<usize>, cx: &App
                 .text_color(p.muted)
                 .child(title),
         )
-        .when_some(count, |this, n| {
-            this.child(
-                div()
-                    .px_1p5()
-                    .py(px(1.))
-                    .rounded_sm()
-                    .bg(p.hover)
-                    .text_size(px(11.))
-                    .text_color(p.muted)
-                    .child(n.to_string()),
-            )
-        })
+        .when_some(count, |this, n| this.child(count_pill(n, cx)))
 }
 
 /// Quiet empty-state card with a `20px` muted Lucide icon, primary message, and optional hint line.
@@ -169,6 +177,7 @@ pub(crate) fn callout_banner(
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .text_size(px(12.5))
                 .text_color(p.text)
                 .child(text),

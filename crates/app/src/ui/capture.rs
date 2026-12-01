@@ -13,7 +13,7 @@
 use std::time::Instant;
 
 use gpui::{
-    div, prelude::*, px, rgb, size, App, Bounds, Context, Entity, EventEmitter, FontWeight, Hsla,
+    div, prelude::*, px, size, App, Bounds, Context, Entity, EventEmitter, FontWeight, Hsla,
     Keystroke, SharedString, Subscription, Window, WindowBounds, WindowHandle, WindowKind,
     WindowOptions,
 };
@@ -279,11 +279,7 @@ impl Render for CaptureView {
         }
         let p = palette(cx);
         let (label_fg, label_bg, label_border) = match self.target {
-            Target::Tomorrow => (
-                rgb(0x090B0F).into(),
-                rgb(0xFE8604).into(),
-                rgb(0xFE8604).into(),
-            ),
+            Target::Tomorrow => (p.accent_fg, p.accent, p.accent),
             Target::Today => (p.muted, p.elevated, p.border),
         };
         let target_pill = div()
@@ -317,7 +313,15 @@ impl Render for CaptureView {
             .py_1p5()
             .bg(p.chrome)
             .when_some(self.error.clone(), |row, e| {
-                row.child(div().text_xs().text_color(p.danger).truncate().child(e))
+                row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(p.danger)
+                        .truncate()
+                        .child(e),
+                )
             })
             .when(self.error.is_none(), |row| {
                 row.child(key_hint("enter", "add", p.muted))
@@ -330,7 +334,7 @@ impl Render for CaptureView {
             .debug_selector(|| "capture-frame".into())
             .size_full()
             .border_1()
-            .border_color(p.border)
+            .border_color(p.popup_border)
             .bg(p.workspace)
             .text_color(p.text)
             .rounded_lg()

@@ -18,11 +18,11 @@ use gpui_component::calendar::{Date as PickedDate, Matcher};
 use gpui_component::date_picker::{DatePickerEvent, DatePickerState};
 use gpui_component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_component::kbd::Kbd;
-use gpui_component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
+use gpui_component::{h_flex, v_flex, Icon, Sizable as _};
 use gpui_kit_assets::IconName;
 use jiff::{civil::Date, ToSpan};
 
-use super::primitives::{empty_state, section_header, view_header};
+use super::primitives::{callout_banner, count_pill, empty_state, section_header, view_header};
 use super::task_row::{day_label, Details, DraggedTask, TaskRow};
 use super::{is_web_link, palette, UiDeps};
 use crate::engine::{Engine, EngineError};
@@ -467,7 +467,6 @@ impl TasksView {
 
     fn render_today(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
-        let mono = cx.theme().mono_font_family.clone();
         let today = self
             .today()
             .map(|d| d.strftime("%A %-d %B").to_string())
@@ -552,17 +551,7 @@ impl TasksView {
                                         .text_color(p.muted)
                                         .child("Done today"),
                                 )
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py(px(1.))
-                                        .rounded_sm()
-                                        .bg(p.hover)
-                                        .font_family(mono.clone())
-                                        .text_xs()
-                                        .text_color(p.muted)
-                                        .child(done_count.to_string()),
-                                )
+                                .child(count_pill(done_count, cx))
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.toggle_done_section(cx)),
                                 ),
@@ -576,7 +565,6 @@ impl TasksView {
 
     fn render_upcoming(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
-        let mono = cx.theme().mono_font_family.clone();
         let today = self.today();
         v_flex()
             .gap_3()
@@ -601,17 +589,7 @@ impl TasksView {
                             .text_color(p.muted)
                             .child(label)
                             .when(!tasks.is_empty(), |this| {
-                                this.child(
-                                    div()
-                                        .px_1p5()
-                                        .py(px(1.))
-                                        .rounded_sm()
-                                        .bg(p.hover)
-                                        .font_family(mono.clone())
-                                        .text_size(px(11.))
-                                        .text_color(p.muted)
-                                        .child(tasks.len().to_string()),
-                                )
+                                this.child(count_pill(tasks.len(), cx))
                             })
                             // Dropping on a day header moves the task to the end of that day.
                             .drag_over::<DraggedTask>(move |s, _, _, _| {
@@ -667,12 +645,10 @@ impl Render for TasksView {
                     .gap_2()
                     .text_color(p.text)
                     .children(self.error.clone().map(|e| {
-                        div()
+                        callout_banner(e, p.danger, cx)
                             .id("tasks-error")
                             .debug_selector(|| "tasks-error".into())
-                            .text_sm()
-                            .text_color(p.danger)
-                            .child(e)
+                            .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.error = None;
                                 cx.notify();
@@ -1002,6 +978,12 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(e.tasks_on(far).unwrap().len(), 1);
         assert!(view.read_with(cx, |v, _| v.error_text()).is_some());
+        draw(cx);
+        assert!(cx.debug_bounds("tasks-error").is_some());
+        let at = center(cx, "tasks-error");
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |v, _| v.error_text()).is_none());
     }
 
     #[gpui::test]

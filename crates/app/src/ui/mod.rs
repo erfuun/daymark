@@ -9,8 +9,6 @@ mod briefing;
 mod capture;
 mod gh_setup;
 mod main_window;
-// Consumed across Tasks 2-6 as views adopt the shared primitives.
-#[allow(dead_code)]
 mod primitives;
 mod settings_view;
 mod task_row;
@@ -118,6 +116,7 @@ pub(crate) struct UiPalette {
     pub hover: Hsla,
     pub active: Hsla,
     pub border: Hsla,
+    pub popup_border: Hsla,
     pub subtle_divider: Hsla,
     pub text: Hsla,
     pub muted: Hsla,
@@ -144,6 +143,7 @@ impl UiPalette {
             hover: alpha_rgb(0xFFFFFF, 0.05),
             active: alpha_rgb(0xFFFFFF, 0.075),
             border: alpha_rgb(0xFFFFFF, 0.08),
+            popup_border: alpha_rgb(0xFFFFFF, 0.14),
             subtle_divider: alpha_rgb(0xFFFFFF, 0.05),
             text: rgb(0xECEEF2).into(),
             muted: rgb(0x7B8291).into(),
@@ -166,6 +166,7 @@ impl UiPalette {
             hover: alpha_rgb(0x0F172A, 0.045),
             active: alpha_rgb(0x0F172A, 0.07),
             border: alpha_rgb(0x0F172A, 0.09),
+            popup_border: alpha_rgb(0x0F172A, 0.14),
             subtle_divider: alpha_rgb(0x0F172A, 0.06),
             text: rgb(0x111318).into(),
             muted: rgb(0x636A79).into(),
@@ -210,7 +211,7 @@ pub(crate) fn apply_palette_to_theme(theme: &mut Theme) {
     colors.sidebar = p.chrome;
     colors.sidebar_border = p.border;
     colors.sidebar_foreground = p.text;
-    colors.sidebar_accent = p.hover;
+    colors.sidebar_accent = p.active;
     colors.sidebar_accent_foreground = p.text;
     colors.sidebar_primary = p.accent;
     colors.sidebar_primary_foreground = p.accent_fg;
@@ -279,7 +280,7 @@ mod tests {
     use gpui_component::{v_flex, IconNamed as _};
 
     use super::primitives::{
-        callout_banner, empty_state, hairline, section_header, status_dot, status_pill,
+        callout_banner, count_pill, empty_state, hairline, section_header, status_dot, status_pill,
         view_header,
     };
     use super::test_support::{draw, open};
@@ -358,6 +359,7 @@ mod tests {
             assert_eq!(theme.primary_foreground, rgb(0x090B0F).into());
             assert_eq!(theme.button_primary_foreground, rgb(0x090B0F).into());
             assert_eq!(theme.sidebar, dark.chrome);
+            assert_eq!(theme.sidebar_accent, dark.active);
             assert_eq!(theme.title_bar, dark.chrome);
             assert_eq!(theme.colors.list, dark.workspace);
             assert_eq!(theme.foreground, dark.text);
@@ -382,6 +384,7 @@ mod tests {
             assert_eq!(theme.primary_foreground, rgb(0x090B0F).into());
             assert_eq!(theme.button_primary_foreground, rgb(0x090B0F).into());
             assert_eq!(theme.sidebar, light.chrome);
+            assert_eq!(theme.sidebar_accent, light.active);
             assert_eq!(theme.title_bar, light.chrome);
             assert_eq!(theme.colors.list, light.workspace);
             assert_eq!(theme.foreground, light.text);
@@ -410,6 +413,7 @@ mod tests {
                     cx,
                 ))
                 .child(section_header("Open", Some(3), cx))
+                .child(count_pill(3, cx))
                 .child(hairline(cx))
                 .child(status_dot(p.success))
                 .child(status_pill("Passing", p.success, cx))
