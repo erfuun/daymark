@@ -3,3 +3,5 @@
 *.redb
 !crates/store/tests/fixtures/*.redb
 /.superpowers/
+/site/.taste-skill/
+/site/shots/
