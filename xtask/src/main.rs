@@ -196,16 +196,16 @@ fn resize(img: &RgbaImage, size: u32) -> RgbaImage {
     let mut pre = img.clone();
     for p in pre.pixels_mut() {
         let a = u16::from(p.0[3]);
-        for i in 0..3 {
-            p.0[i] = ((u16::from(p.0[i]) * a + 127) / 255) as u8;
+        for c in &mut p.0[..3] {
+            *c = ((u16::from(*c) * a + 127) / 255) as u8;
         }
     }
     let mut out = imageops::resize(&pre, size, size, FilterType::Lanczos3);
     for p in out.pixels_mut() {
         let a = u16::from(p.0[3]);
-        for i in 0..3 {
+        for c in &mut p.0[..3] {
             // Fully transparent pixels (a == 0) get black.
-            p.0[i] = (u16::from(p.0[i]) * 255 + a / 2)
+            *c = (u16::from(*c) * 255 + a / 2)
                 .checked_div(a)
                 .unwrap_or(0)
                 .min(255) as u8;
