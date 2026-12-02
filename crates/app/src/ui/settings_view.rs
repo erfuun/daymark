@@ -397,9 +397,12 @@ impl Render for SettingsView {
                     .children(problems.github.as_ref().map(|e| {
                         callout_banner(format!("GitHub is not connected: {e}"), p.warning, cx)
                     }))
-                    .children(problems.logging.as_ref().map(|e| {
-                        callout_banner(format!("Logging is off: {e}"), p.muted, cx)
-                    }))
+                    .children(
+                        problems
+                            .logging
+                            .as_ref()
+                            .map(|e| callout_banner(format!("Logging is off: {e}"), p.muted, cx)),
+                    )
                     .child(
                         v_flex()
                             .gap_3()
@@ -459,12 +462,10 @@ impl Render for SettingsView {
                                     .child(
                                         div().font_family(mono).child(Textarea::new(&self.watched)),
                                     )
-                                    .child(
-                                        div().text_size(px(12.)).text_color(p.muted).child(
-                                            "One per line: owner/name, optionally @branch and \
+                                    .child(div().text_size(px(12.)).text_color(p.muted).child(
+                                        "One per line: owner/name, optionally @branch and \
                                              : workflow files (for example acme/api@main: ci.yml).",
-                                        ),
-                                    ),
+                                    )),
                             ),
                     )
                     .child(
@@ -474,20 +475,20 @@ impl Render for SettingsView {
                                 .primary()
                                 .small()
                                 .disabled(self.saving)
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.save(window, cx)),
-                                ),
+                                .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
                         ),
                     )
-                    .children(self.notes.iter().map(|note| match note {
-                        Note::Info(text) => div()
-                            .text_size(px(13.))
-                            .text_color(p.success)
-                            .child(text.clone()),
-                        Note::Error(text) => div()
-                            .text_size(px(13.))
-                            .text_color(p.danger)
-                            .child(text.clone()),
+                    .children(self.notes.iter().map(|note| {
+                        match note {
+                            Note::Info(text) => div()
+                                .text_size(px(13.))
+                                .text_color(p.success)
+                                .child(text.clone()),
+                            Note::Error(text) => div()
+                                .text_size(px(13.))
+                                .text_color(p.danger)
+                                .child(text.clone()),
+                        }
                     })),
             )
     }

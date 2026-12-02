@@ -244,7 +244,11 @@ fn nav_item(
 ) -> SidebarMenuItem {
     let icon_color = if active { p.accent } else { p.muted };
     SidebarMenuItem::new(section.label())
-        .icon(Icon::new(section.icon()).size(px(14.)).text_color(icon_color))
+        .icon(
+            Icon::new(section.icon())
+                .size(px(14.))
+                .text_color(icon_color),
+        )
         .active(active)
         .px_2p5()
         .py_1p5()

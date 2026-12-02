@@ -157,7 +157,11 @@ fn code_chip(cmd: &str, mono: &SharedString, p: &UiPalette) -> gpui::Div {
 }
 
 fn render_step_line(line: String, mono: &SharedString, p: &UiPalette) -> gpui::AnyElement {
-    const COMMANDS: [&str; 3] = ["winget install GitHub.cli", "gh auth login", "gh auth status"];
+    const COMMANDS: [&str; 3] = [
+        "winget install GitHub.cli",
+        "gh auth login",
+        "gh auth status",
+    ];
     for cmd in COMMANDS {
         if let Some(pos) = line.find(cmd) {
             let before = line[..pos].trim_end_matches('`').trim_end().to_string();
@@ -217,9 +221,7 @@ impl Render for GhSetup {
                                 .border_color(p.border)
                                 .bg(p.control)
                                 .child(
-                                    Icon::new(IconName::Github)
-                                        .size(px(16.))
-                                        .text_color(p.text),
+                                    Icon::new(IconName::Github).size(px(16.)).text_color(p.text),
                                 ),
                         )
                         .child(
@@ -231,9 +233,11 @@ impl Render for GhSetup {
                         ),
                 )
                 .child(
-                    v_flex()
-                        .gap_2()
-                        .children(lines.into_iter().map(|line| render_step_line(line, &mono, &p))),
+                    v_flex().gap_2().children(
+                        lines
+                            .into_iter()
+                            .map(|line| render_step_line(line, &mono, &p)),
+                    ),
                 )
                 .child(
                     h_flex()

@@ -660,10 +660,13 @@ impl Render for BriefingView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         let content = match &self.shown {
-            Shown::Nothing => {
-                empty_state(IconName::FileText, "No briefing yet", Some(NOTHING_YET.into()), cx)
-                    .into_any_element()
-            }
+            Shown::Nothing => empty_state(
+                IconName::FileText,
+                "No briefing yet",
+                Some(NOTHING_YET.into()),
+                cx,
+            )
+            .into_any_element(),
             Shown::Loading => div()
                 .text_size(px(13.))
                 .text_color(p.muted)

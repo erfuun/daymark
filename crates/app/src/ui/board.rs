@@ -681,7 +681,12 @@ impl BoardView {
                         .rounded_sm()
                         .bg(p.hover)
                         .child(status_dot(p.muted))
-                        .child(div().text_size(px(12.)).text_color(p.muted).child(CONNECTING)),
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(p.muted)
+                                .child(CONNECTING),
+                        ),
                 )
             })
             .children(header.limited.map(|l| {
@@ -750,14 +755,13 @@ impl BoardView {
                     Err(e) => vec![callout_banner(e.clone(), p.danger, cx)
                         .debug_selector(|| "my-prs-error".into())
                         .into_any_element()],
-                    Ok(prs) if prs.is_empty() => vec![empty_state(
-                        IconName::GitPullRequest,
-                        "No open PRs.",
-                        None,
-                        cx,
-                    )
-                    .debug_selector(|| "my-prs-empty".into())
-                    .into_any_element()],
+                    Ok(prs) if prs.is_empty() => {
+                        vec![
+                            empty_state(IconName::GitPullRequest, "No open PRs.", None, cx)
+                                .debug_selector(|| "my-prs-empty".into())
+                                .into_any_element(),
+                        ]
+                    }
                     Ok(prs) => prs
                         .iter()
                         .enumerate()

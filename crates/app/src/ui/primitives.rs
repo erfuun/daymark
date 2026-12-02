@@ -133,11 +133,7 @@ pub(crate) fn status_dot(color: Hsla) -> Div {
 }
 
 /// Restrained status chip: `1px` border, elevated surface, `6px` semantic dot, and concise label.
-pub(crate) fn status_pill(
-    label: impl Into<SharedString>,
-    dot_color: Hsla,
-    cx: &App,
-) -> Div {
+pub(crate) fn status_pill(label: impl Into<SharedString>, dot_color: Hsla, cx: &App) -> Div {
     let p = palette(cx);
     let label: SharedString = label.into();
 
@@ -155,11 +151,7 @@ pub(crate) fn status_pill(
 }
 
 /// Compact `1px` bordered callout banner tinted with `tone_color`.
-pub(crate) fn callout_banner(
-    text: impl Into<SharedString>,
-    tone_color: Hsla,
-    cx: &App,
-) -> Div {
+pub(crate) fn callout_banner(text: impl Into<SharedString>, tone_color: Hsla, cx: &App) -> Div {
     let p = palette(cx);
     let text: SharedString = text.into();
 

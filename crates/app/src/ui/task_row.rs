@@ -170,7 +170,9 @@ impl RenderOnce for TaskRow {
                 .truncate()
                 .text_size(px(13.5))
                 .text_color(p.text)
-                .when(!open, |d| d.line_through().text_color(p.muted).opacity(0.75))
+                .when(!open, |d| {
+                    d.line_through().text_color(p.muted).opacity(0.75)
+                })
                 .child(task.title.clone())
                 .when(open, |d| {
                     let view = view.clone();
