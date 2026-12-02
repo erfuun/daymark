@@ -18,10 +18,12 @@ use gpui::{
     Window,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::{h_flex, v_flex, ActiveTheme as _};
+use gpui_component::{h_flex, v_flex, Icon, Sizable as _};
+use gpui_kit_assets::IconName;
 use jiff::civil::Date;
 
-use super::UiDeps;
+use super::primitives::{callout_banner, empty_state, section_header};
+use super::{palette, UiDeps};
 use crate::engine::Engine;
 use crate::runtime::Rt;
 
@@ -426,51 +428,65 @@ impl BriefingView {
         div().debug_selector(|| "briefing-dismiss".into()).child(
             Button::new("briefing-dismiss")
                 .primary()
+                .small()
                 .label("Dismiss")
                 .on_click(cx.listener(|this, _, _, cx| this.dismiss(cx))),
         )
     }
 
     fn render_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (muted, danger, active, hover) = (
-            theme.muted_foreground,
-            theme.danger,
-            theme.list_active,
-            theme.list_hover,
-        );
+        let p = palette(cx);
         let list = match &self.days {
             Days::Loading => div()
-                .text_sm()
-                .text_color(muted)
+                .px_2p5()
+                .text_size(px(12.5))
+                .text_color(p.muted)
                 .child("Loading…")
                 .into_any_element(),
             Days::Failed(e) => div()
                 .debug_selector(|| "history-error".into())
-                .text_sm()
-                .text_color(danger)
+                .px_2p5()
+                .text_size(px(12.5))
+                .text_color(p.danger)
                 .child(e.clone())
                 .into_any_element(),
             Days::Loaded(days) if days.is_empty() => div()
-                .text_sm()
-                .text_color(muted)
+                .px_2p5()
+                .text_size(px(12.5))
+                .text_color(p.muted)
                 .child("None yet. The first one is built when the next day starts.")
                 .into_any_element(),
             Days::Loaded(days) => v_flex()
                 .gap_0p5()
                 .children(days.iter().map(|&day| {
                     let selected = self.selected == Some(day);
-                    div()
+                    h_flex()
                         .debug_selector(move || format!("history-{day}"))
                         .id(SharedString::from(format!("history-{day}")))
-                        .px_2()
-                        .py_1()
+                        .items_center()
+                        .gap_2()
+                        .px_2p5()
+                        .py_1p5()
                         .rounded_md()
-                        .text_sm()
+                        .text_size(px(13.))
+                        .text_color(if selected { p.text } else { p.muted })
                         .cursor_pointer()
-                        .when(selected, |d| d.bg(active))
-                        .hover(move |s| s.bg(hover))
-                        .child(day.strftime("%a %-d %b %Y").to_string())
+                        .when(selected, |d| d.bg(p.active).font_weight(FontWeight::MEDIUM))
+                        .hover(move |s| s.bg(p.hover))
+                        .child(
+                            div()
+                                .w(px(2.))
+                                .h(px(14.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .when(selected, |bar| bar.bg(p.accent)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(day.strftime("%a %-d %b %Y").to_string()),
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| this.select_day(day, cx)))
                 }))
                 .into_any_element(),
@@ -479,15 +495,18 @@ impl BriefingView {
             .w(px(200.))
             .h_full()
             .flex_none()
-            .p_4()
-            .gap_2()
+            .p_3()
+            .gap_1()
             .border_r_1()
-            .border_color(cx.theme().border)
+            .border_color(p.border)
             .child(
                 div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Past briefings"),
+                    .px_2p5()
+                    .py_1()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.muted)
+                    .child("PAST BRIEFINGS"),
             )
             .child(list)
     }
@@ -498,71 +517,140 @@ impl BriefingView {
         kind: BriefingKind,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
+        let p = palette(cx);
         let title = briefing_title(briefing, kind);
         let subtitle = briefing.day.strftime("%A %-d %B").to_string();
         v_flex()
-            .gap_4()
+            .gap_5()
             .child(
                 h_flex()
+                    .w_full()
                     .gap_3()
                     .items_center()
+                    .justify_between()
                     .child(
-                        div()
-                            .debug_selector(|| "briefing-title".into())
-                            .text_xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
+                        h_flex()
+                            .items_baseline()
+                            .gap_2p5()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .debug_selector(|| "briefing-title".into())
+                                    .text_size(px(18.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(13.))
+                                    .text_color(p.muted)
+                                    .truncate()
+                                    .child(subtitle),
+                            ),
                     )
-                    .child(div().text_sm().text_color(muted).child(subtitle))
-                    .child(div().flex_1())
-                    .when(self.copied, |row| {
-                        row.child(
-                            div()
-                                .debug_selector(|| "briefing-copied".into())
-                                .text_sm()
-                                .text_color(muted)
-                                .child("Copied"),
-                        )
-                    })
                     .child(
-                        div().debug_selector(|| "briefing-copy".into()).child(
-                            Button::new("briefing-copy")
-                                .label("Copy as Markdown")
-                                .on_click(cx.listener(|this, _, _, cx| this.copy_markdown(cx))),
-                        ),
-                    )
-                    .child(self.dismiss_button(cx)),
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .when(self.copied, |row| {
+                                row.child(
+                                    h_flex()
+                                        .debug_selector(|| "briefing-copied".into())
+                                        .items_center()
+                                        .gap_1()
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(p.success.alpha(0.30))
+                                        .bg(p.success.alpha(0.10))
+                                        .text_size(px(11.5))
+                                        .text_color(p.success)
+                                        .child(
+                                            Icon::new(IconName::Check)
+                                                .size(px(12.))
+                                                .text_color(p.success),
+                                        )
+                                        .child("Copied"),
+                                )
+                            })
+                            .child(
+                                div().debug_selector(|| "briefing-copy".into()).child(
+                                    Button::new("briefing-copy")
+                                        .outline()
+                                        .small()
+                                        .icon(Icon::new(IconName::Copy).size(px(13.)))
+                                        .label("Copy as Markdown")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.copy_markdown(cx)),
+                                        ),
+                                ),
+                            )
+                            .child(self.dismiss_button(cx)),
+                    ),
             )
             .children(sections(briefing).into_iter().map(|part| {
                 let title = part.title;
+                let bullet_color = match title {
+                    "Done" | "Merged" => p.success,
+                    _ => p.accent,
+                };
                 let body = match part.body {
                     Body::Lines(lines) => v_flex()
+                        .gap_1p5()
                         .children(lines.into_iter().map(move |line| {
                             let selector = format!("{title}: {line}");
-                            div()
+                            h_flex()
                                 .debug_selector(move || selector)
-                                .child(format!("• {line}"))
+                                .items_start()
+                                .gap_2p5()
+                                .child(
+                                    div()
+                                        .mt(px(7.))
+                                        .size(px(5.))
+                                        .rounded_full()
+                                        .bg(bullet_color)
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(13.5))
+                                        .text_color(p.text)
+                                        .child(line),
+                                )
                         }))
                         .into_any_element(),
-                    Body::Empty => div().text_color(muted).child("None").into_any_element(),
+                    Body::Empty => div()
+                        .text_size(px(13.))
+                        .italic()
+                        .text_color(p.muted)
+                        .child("None")
+                        .into_any_element(),
                     Body::Unavailable => div()
                         .debug_selector(move || format!("unavailable-{title}"))
+                        .text_size(px(13.))
                         .italic()
-                        .text_color(muted)
+                        .text_color(p.muted)
                         .child(UNAVAILABLE)
                         .into_any_element(),
                     Body::Text(text) => {
                         let selector = format!("{title}: {text}");
                         div()
                             .debug_selector(move || selector)
+                            .text_size(px(13.5))
+                            .text_color(p.text)
                             .child(text)
                             .into_any_element()
                     }
                 };
                 v_flex()
-                    .gap_1()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                    .gap_2()
+                    .child(section_header(title, None, cx))
                     .child(body)
             }))
     }
@@ -570,22 +658,26 @@ impl BriefingView {
 
 impl Render for BriefingView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let danger = cx.theme().danger;
+        let p = palette(cx);
         let content = match &self.shown {
-            Shown::Nothing => div()
-                .text_color(muted)
-                .child(NOTHING_YET)
+            Shown::Nothing => empty_state(
+                IconName::FileText,
+                "No briefing yet",
+                Some(NOTHING_YET.into()),
+                cx,
+            )
+            .into_any_element(),
+            Shown::Loading => div()
+                .text_size(px(13.))
+                .text_color(p.muted)
+                .child("Loading…")
                 .into_any_element(),
-            Shown::Loading => div().text_color(muted).child("Loading…").into_any_element(),
             Shown::Failed(e) => v_flex()
                 .gap_3()
                 .items_start()
                 .child(
-                    div()
-                        .debug_selector(|| "briefing-error".into())
-                        .text_color(danger)
-                        .child(e.clone()),
+                    callout_banner(e.clone(), p.danger, cx)
+                        .debug_selector(|| "briefing-error".into()),
                 )
                 .child(self.dismiss_button(cx))
                 .into_any_element(),
@@ -603,7 +695,7 @@ impl Render for BriefingView {
                     .flex_1()
                     .h_full()
                     .overflow_y_scroll()
-                    .child(v_flex().max_w(px(760.)).p_6().child(content)),
+                    .child(v_flex().max_w(px(720.)).p_6().gap_5().child(content)),
             )
     }
 }
@@ -886,6 +978,36 @@ mod tests {
             cx.read_from_clipboard().and_then(|c| c.text()),
             Some(briefing_markdown(&b))
         );
+        draw(cx);
+        assert!(cx.debug_bounds("briefing-copied").is_some());
+    }
+
+    #[gpui::test]
+    async fn briefing_renders_sections_and_copy_state(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let (view, cx) = open_view(cx, &s);
+        let b = full_briefing();
+        view.update(cx, |v, cx| v.show(b, BriefingKind::Saved, cx));
+        draw(cx);
+
+        assert!(cx.debug_bounds("briefing-title").is_some());
+        assert!(cx.debug_bounds("briefing-copy").is_some());
+        assert!(cx.debug_bounds("briefing-dismiss").is_some());
+        assert!(cx.debug_bounds("briefing-copied").is_none());
+        assert!(cx.debug_bounds("Done: Write ADRs").is_some());
+        assert!(cx
+            .debug_bounds("Merged: acme/api#12 Add health check")
+            .is_some());
+        assert!(cx
+            .debug_bounds("Carried over: Fix flaky test (×2)")
+            .is_some());
+        assert!(cx.debug_bounds("Today: Review PR").is_some());
+        assert!(cx
+            .debug_bounds("Waiting on you: 3 items · 1 of your PRs failing CI")
+            .is_some());
+
+        let at = center(cx, "briefing-copy");
+        cx.simulate_click(at, Modifiers::none());
         draw(cx);
         assert!(cx.debug_bounds("briefing-copied").is_some());
     }

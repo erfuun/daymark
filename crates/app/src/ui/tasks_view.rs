@@ -10,17 +10,21 @@ use std::sync::Arc;
 
 use daymark_core::{Task, TaskId, TaskStatus};
 use gpui::{
-    div, prelude::*, px, Context, Entity, EventEmitter, SharedString, Subscription, Window,
+    div, prelude::*, px, Context, Entity, EventEmitter, FontWeight, Keystroke, SharedString,
+    Subscription, Window,
 };
 use gpui_component::button::Button;
 use gpui_component::calendar::{Date as PickedDate, Matcher};
 use gpui_component::date_picker::{DatePickerEvent, DatePickerState};
 use gpui_component::input::{Input, InputEvent, InputState, TextareaState};
-use gpui_component::{h_flex, v_flex, ActiveTheme as _};
+use gpui_component::kbd::Kbd;
+use gpui_component::{h_flex, v_flex, Icon, Sizable as _};
+use gpui_kit_assets::IconName;
 use jiff::{civil::Date, ToSpan};
 
+use super::primitives::{callout_banner, count_pill, empty_state, section_header, view_header};
 use super::task_row::{day_label, Details, DraggedTask, TaskRow};
-use super::{is_web_link, UiDeps};
+use super::{is_web_link, palette, UiDeps};
 use crate::engine::{Engine, EngineError};
 
 /// How many days Upcoming shows.
@@ -462,77 +466,135 @@ impl TasksView {
     }
 
     fn render_today(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
+        let p = palette(cx);
         let today = self
             .today()
             .map(|d| d.strftime("%A %-d %B").to_string())
             .unwrap_or_default();
         let done_count = self.snapshot.done.len();
+        let wrap_up_button = div()
+            .debug_selector(|| "wrap-up".into())
+            .child(
+                Button::new("wrap-up")
+                    .label("Wrap up day")
+                    .outline()
+                    .small()
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(WrapUpRequested))),
+            )
+            .into_any_element();
+        let add_bar = h_flex()
+            .debug_selector(|| "today-add-bar".into())
+            .w_full()
+            .items_center()
+            .gap_2()
+            .px_2p5()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(p.border)
+            .bg(p.control)
+            .child(Icon::new(IconName::Plus).size(px(14.)).text_color(p.muted))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.add_input).appearance(false).small()),
+            )
+            .child(Kbd::new(Keystroke::parse("enter").unwrap()).outline());
+
         v_flex()
             .gap_2()
-            .child(
-                h_flex()
-                    .items_center()
-                    .child(heading("Today", today))
-                    .child(div().flex_1())
-                    .child(
-                        div().debug_selector(|| "wrap-up".into()).child(
-                            Button::new("wrap-up")
-                                .label("Wrap up day")
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(WrapUpRequested))),
-                        ),
-                    ),
-            )
-            .child(Input::new(&self.add_input))
+            .child(view_header("Today", today, Some(wrap_up_button), cx))
+            .child(add_bar)
             .child(
                 v_flex()
+                    .pt_1()
+                    .gap_0p5()
                     .children(self.snapshot.open.iter().map(|t| self.row(t, cx)))
                     .when(self.snapshot.open.is_empty(), |d| {
-                        d.child(div().py_2().text_color(muted).child("Nothing open today."))
+                        d.child(
+                            empty_state(
+                                IconName::CircleCheck,
+                                "Nothing open today",
+                                Some("Add a task above or press Ctrl+Alt+Space anywhere.".into()),
+                                cx,
+                            )
+                            .debug_selector(|| "today-empty".into()),
+                        )
                     }),
             )
             .when(done_count > 0, |d| {
+                let chevron = if self.done_open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                };
                 d.child(
-                    div()
-                        .id("done-toggle")
+                    v_flex()
                         .pt_3()
-                        .text_sm()
-                        .text_color(muted)
-                        .cursor_pointer()
-                        .child(format!(
-                            "{} Done today ({done_count})",
-                            if self.done_open { "▾" } else { "▸" }
-                        ))
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_done_section(cx))),
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .id("done-toggle")
+                                .items_center()
+                                .gap_1p5()
+                                .py_1()
+                                .px_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.hover))
+                                .child(Icon::new(chevron).size(px(14.)).text_color(p.muted))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.muted)
+                                        .child("Done today"),
+                                )
+                                .child(count_pill(done_count, cx))
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.toggle_done_section(cx)),
+                                ),
+                        )
+                        .when(self.done_open, |d| {
+                            d.children(self.snapshot.done.iter().map(|t| self.row(t, cx)))
+                        }),
                 )
-                .when(self.done_open, |d| {
-                    d.children(self.snapshot.done.iter().map(|t| self.row(t, cx)))
-                })
             })
     }
 
     fn render_upcoming(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let primary = cx.theme().primary;
+        let p = palette(cx);
         let today = self.today();
         v_flex()
             .gap_3()
-            .child(heading("Upcoming", "Next 7 days".into()))
+            .child(view_header("Upcoming", "Next 7 days", None, cx))
             .children(self.snapshot.upcoming.iter().map(|(day, tasks)| {
                 let day = *day;
                 let label = today.map(|t| day_label(day, t)).unwrap_or_default();
                 v_flex()
+                    .gap_1()
                     .child(
-                        div()
+                        h_flex()
                             .id(SharedString::from(format!("day-{day}")))
-                            .py_1()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .debug_selector(move || format!("day-{day}"))
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .pb_1p5()
                             .border_b_1()
-                            .border_color(cx.theme().border)
+                            .border_color(p.subtle_divider)
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.muted)
                             .child(label)
+                            .when(!tasks.is_empty(), |this| {
+                                this.child(count_pill(tasks.len(), cx))
+                            })
                             // Dropping on a day header moves the task to the end of that day.
-                            .drag_over::<DraggedTask>(move |s, _, _, _| s.text_color(primary))
+                            .drag_over::<DraggedTask>(move |s, _, _, _| {
+                                s.text_color(p.accent).border_color(p.accent)
+                            })
                             .on_drop(cx.listener(move |this, d: &DraggedTask, _, cx| {
                                 this.move_to_day(d.id, day, cx)
                             })),
@@ -542,24 +604,18 @@ impl TasksView {
                         d.child(
                             div()
                                 .py_1()
-                                .text_sm()
-                                .text_color(muted)
-                                .child("Nothing planned."),
+                                .px_2p5()
+                                .text_size(px(12.))
+                                .text_color(p.muted)
+                                .child("Nothing planned"),
                         )
                     })
             }))
             .when(!self.snapshot.later.is_empty(), |d| {
                 d.child(
                     v_flex()
-                        .child(
-                            div()
-                                .py_1()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .border_b_1()
-                                .border_color(cx.theme().border)
-                                .child("Later"),
-                        )
+                        .gap_1()
+                        .child(section_header("Later", Some(self.snapshot.later.len()), cx))
                         .children(
                             self.snapshot
                                 .later
@@ -571,22 +627,9 @@ impl TasksView {
     }
 }
 
-fn heading(title: &'static str, subtitle: String) -> impl IntoElement {
-    h_flex()
-        .gap_3()
-        .items_baseline()
-        .child(
-            div()
-                .text_xl()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(title),
-        )
-        .child(div().text_sm().opacity(0.7).child(subtitle))
-}
-
 impl Render for TasksView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let danger = cx.theme().danger;
+        let p = palette(cx);
         let body = match self.mode {
             TasksMode::Today => self.render_today(cx).into_any_element(),
             TasksMode::Upcoming => self.render_upcoming(cx).into_any_element(),
@@ -600,12 +643,12 @@ impl Render for TasksView {
                     .max_w(px(760.))
                     .p_6()
                     .gap_2()
+                    .text_color(p.text)
                     .children(self.error.clone().map(|e| {
-                        div()
+                        callout_banner(e, p.danger, cx)
                             .id("tasks-error")
-                            .text_sm()
-                            .text_color(danger)
-                            .child(e)
+                            .debug_selector(|| "tasks-error".into())
+                            .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.error = None;
                                 cx.notify();
@@ -935,6 +978,12 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(e.tasks_on(far).unwrap().len(), 1);
         assert!(view.read_with(cx, |v, _| v.error_text()).is_some());
+        draw(cx);
+        assert!(cx.debug_bounds("tasks-error").is_some());
+        let at = center(cx, "tasks-error");
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |v, _| v.error_text()).is_none());
     }
 
     #[gpui::test]
@@ -972,5 +1021,59 @@ mod tests {
             cx.debug_bounds("row-Carried").is_none(),
             "Today rows are not drawn"
         );
+    }
+
+    #[gpui::test]
+    async fn empty_today_shows_empty_state_selector(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let (_view, cx) = open_tasks(cx, &s);
+        draw(cx);
+        assert!(cx.debug_bounds("today-empty").is_some());
+        assert!(cx.debug_bounds("today-add-bar").is_some());
+    }
+
+    #[gpui::test]
+    async fn narrow_window_keeps_long_title_row_actions_bounded(cx: &mut TestAppContext) {
+        use gpui::size;
+        use gpui_component::Root;
+
+        let s = setup(cx, None);
+        let title = "A".repeat(140);
+        s.deps
+            .engine
+            .add_task(&title, s.deps.engine.today())
+            .unwrap();
+
+        let deps = s.deps.clone();
+        let handle = cx.open_window(size(px(760.), px(520.)), |window, cx| {
+            let view = cx.new(|cx| TasksView::new(deps, window, cx));
+            Root::new(view, window, cx)
+        });
+        let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+        vcx.run_until_parked();
+        draw(&mut vcx);
+
+        let sel = |prefix: &str| -> &'static str {
+            Box::leak(format!("{prefix}-{title}").into_boxed_str())
+        };
+        let row = vcx
+            .debug_bounds(sel("row"))
+            .expect("row selector should be drawn");
+        let check = vcx
+            .debug_bounds(sel("check"))
+            .expect("check selector should be drawn");
+        let expand = vcx
+            .debug_bounds(sel("expand"))
+            .expect("expand selector should be drawn");
+        let menu = vcx
+            .debug_bounds(sel("menu"))
+            .expect("menu selector should be drawn");
+
+        assert!(row.size.width > px(0.));
+        assert!(check.size.width > px(0.));
+        assert!(expand.size.width > px(0.));
+        assert!(menu.size.width > px(0.));
+        assert!(expand.right() <= row.right());
+        assert!(menu.right() <= row.right());
     }
 }

@@ -13,22 +13,24 @@
 use std::time::Instant;
 
 use gpui::{
-    div, prelude::*, px, size, App, Bounds, Context, Entity, EventEmitter, SharedString,
-    Subscription, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    div, prelude::*, px, size, App, Bounds, Context, Entity, EventEmitter, FontWeight, Hsla,
+    Keystroke, SharedString, Subscription, Window, WindowBounds, WindowHandle, WindowKind,
+    WindowOptions,
 };
 use gpui_component::input::{Escape, IndentInline, Input, InputEvent, InputState, OutdentInline};
-use gpui_component::{h_flex, v_flex, ActiveTheme as _, Root};
+use gpui_component::kbd::Kbd;
+use gpui_component::{h_flex, v_flex, Icon, Root};
+use gpui_kit_assets::IconName;
 use jiff::ToSpan;
 use windows_sys::Win32::Foundation::HWND;
 
-use super::{apply_theme, UiDeps};
+use super::primitives::hairline;
+use super::{apply_theme, palette, UiDeps};
 use crate::window::{hide_popup, hwnd_of, previous_foreground, show_popup};
 
 /// The box's size in logical pixels.
 const WIDTH: f32 = 560.;
-const HEIGHT: f32 = 96.;
-
-const HINT: &str = "Enter adds it. Tab switches between today and tomorrow. Esc closes.";
+const HEIGHT: f32 = 104.;
 
 /// Emitted after the box added a task, so the main window can re-read its lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,6 +261,14 @@ impl CaptureView {
     }
 }
 
+fn key_hint(key: &'static str, label: &'static str, muted: Hsla) -> impl IntoElement {
+    h_flex()
+        .items_center()
+        .gap_1p5()
+        .child(Kbd::new(Keystroke::parse(key).expect("valid keystroke")).outline())
+        .child(div().text_xs().text_color(muted).child(label))
+}
+
 impl Render for CaptureView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(at) = self.shown_at.take() {
@@ -267,23 +277,68 @@ impl Render for CaptureView {
                 at.elapsed().as_secs_f64() * 1000.
             );
         }
-        let theme = cx.theme();
-        let (label_fg, label_bg) = match self.target {
-            Target::Tomorrow => (theme.primary_foreground, theme.primary),
-            Target::Today => (theme.muted_foreground, theme.muted),
+        let p = palette(cx);
+        let (label_fg, label_bg, label_border) = match self.target {
+            Target::Tomorrow => (p.accent_fg, p.accent, p.accent),
+            Target::Today => (p.muted, p.elevated, p.border),
         };
-        let (note, note_color) = match &self.error {
-            Some(e) => (e.clone(), theme.danger),
-            None => (HINT.into(), theme.muted_foreground),
-        };
+        let target_pill = div()
+            .id("capture-target")
+            .debug_selector(|| "capture-target".into())
+            .cursor_pointer()
+            .px_2p5()
+            .py_1()
+            .min_w(px(84.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .border_1()
+            .border_color(label_border)
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(label_fg)
+            .bg(label_bg)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_target(cx);
+                this.input.update(cx, |s, cx| s.focus(window, cx));
+            }))
+            .child(self.target.label());
+
+        let footer = h_flex()
+            .w_full()
+            .items_center()
+            .gap_4()
+            .px_3p5()
+            .py_1p5()
+            .bg(p.chrome)
+            .when_some(self.error.clone(), |row, e| {
+                row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(p.danger)
+                        .truncate()
+                        .child(e),
+                )
+            })
+            .when(self.error.is_none(), |row| {
+                row.child(key_hint("enter", "add", p.muted))
+                    .child(key_hint("tab", "switch day", p.muted))
+                    .child(key_hint("escape", "close", p.muted))
+            });
+
         v_flex()
             .id("capture")
+            .debug_selector(|| "capture-frame".into())
             .size_full()
-            .px_4()
-            .py_3()
-            .gap_2()
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .border_1()
+            .border_color(p.popup_border)
+            .bg(p.workspace)
+            .text_color(p.text)
+            .rounded_lg()
+            .overflow_hidden()
             // A single-line field passes on Tab, Shift+Tab and an Escape it has no use for.
             // Handled here, Tab never reaches Root's focus-next binding.
             .on_action(cx.listener(|this, _: &IndentInline, _, cx| this.toggle_target(cx)))
@@ -291,24 +346,28 @@ impl Render for CaptureView {
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.discard(window, cx)))
             .child(
                 h_flex()
-                    .gap_2()
-                    .child(div().flex_1().child(Input::new(&self.input)))
+                    .w_full()
+                    .flex_1()
+                    .px_3p5()
+                    .py_2p5()
+                    .gap_2p5()
+                    .items_center()
+                    .child(
+                        Icon::new(IconName::Sunrise)
+                            .size(px(15.))
+                            .text_color(p.accent)
+                            .flex_shrink_0(),
+                    )
                     .child(
                         div()
-                            .px_2()
-                            .py_1()
-                            .min_w(px(84.))
-                            .flex()
-                            .justify_center()
-                            .rounded_md()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(label_fg)
-                            .bg(label_bg)
-                            .child(self.target.label()),
-                    ),
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.input).appearance(false).px_0()),
+                    )
+                    .child(target_pill),
             )
-            .child(div().text_xs().text_color(note_color).child(note))
+            .child(hairline(cx))
+            .child(footer)
     }
 }
 
@@ -406,11 +465,11 @@ mod tests {
     use std::rc::Rc;
 
     use daymark_core::Task;
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use jiff::ToSpan;
 
     use super::*;
-    use crate::ui::test_support::{setup, Setup};
+    use crate::ui::test_support::{center, draw, setup, Setup};
 
     struct Opened {
         capture: CaptureWindow,
@@ -742,5 +801,53 @@ mod tests {
         assert_eq!(w.label(), "Tomorrow");
         assert!(w.error().is_some());
         assert_eq!(w.added.get(), 0);
+    }
+
+    #[gpui::test]
+    async fn capture_renders_command_frame_and_toggles_target_without_breaking_esc(
+        cx: &mut TestAppContext,
+    ) {
+        let s = setup(cx, None);
+        let mut w = open_capture(cx, &s);
+        w.show();
+        draw(&mut w.cx);
+
+        assert!(w.cx.debug_bounds("capture-frame").is_some());
+        assert!(w.cx.debug_bounds("capture-target").is_some());
+
+        w.type_text("draft task");
+        w.cx.dispatch_action(IndentInline);
+        w.cx.run_until_parked();
+        assert_eq!(w.label(), "Tomorrow");
+
+        w.cx.dispatch_action(Escape);
+        w.cx.run_until_parked();
+        assert!(!w.shown());
+        assert_eq!(w.value(), "");
+        assert_eq!(w.label(), "Today");
+    }
+
+    #[gpui::test]
+    async fn clicking_target_pill_toggles_day_and_keeps_focus(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let e = s.deps.engine.clone();
+        let tomorrow = e.today().checked_add(1.day()).unwrap();
+        let mut w = open_capture(cx, &s);
+        w.show();
+        draw(&mut w.cx);
+
+        assert!(w.cx.debug_bounds("kbd:enter").is_some());
+        assert!(w.cx.debug_bounds("kbd:tab").is_some());
+        assert!(w.cx.debug_bounds("kbd:escape").is_some());
+
+        let target_center = center(&mut w.cx, "capture-target");
+        w.cx.simulate_click(target_center, Modifiers::none());
+        w.cx.run_until_parked();
+        assert_eq!(w.label(), "Tomorrow");
+
+        w.type_text("clicked tomorrow");
+        w.press("enter");
+        assert_eq!(titles(e.tasks_on(tomorrow).unwrap()), ["clicked tomorrow"]);
+        assert!(!w.shown());
     }
 }

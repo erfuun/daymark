@@ -5,15 +5,16 @@
 use std::rc::Rc;
 
 use daymark_core::Briefing;
-use gpui::{div, prelude::*, px, Context, Entity, SharedString, Subscription, Window};
-use gpui_component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
-use gpui_component::{h_flex, ActiveTheme as _};
+use gpui::{div, prelude::*, px, Context, Entity, FontWeight, Subscription, Window};
+use gpui_component::sidebar::{Sidebar, SidebarItem, SidebarMenu, SidebarMenuItem};
+use gpui_component::{h_flex, v_flex, Icon, TitleBar};
+use gpui_kit_assets::IconName;
 
 use super::board::{board_badge, BoardView};
 use super::briefing::{BriefingDismissed, BriefingKind, BriefingView};
 use super::settings_view::{SettingsSaved, SettingsView};
 use super::tasks_view::{TasksMode, TasksView, WrapUpRequested};
-use super::{apply_theme, UiDeps};
+use super::{apply_theme, palette, UiDeps, UiPalette};
 use crate::window::{hide_window, is_minimized};
 
 /// Says whether the window is minimized. Win32 `IsIconic` in the app; tests inject a fake.
@@ -35,12 +36,11 @@ pub enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 5] = [
+    const PRIMARY: [Section; 4] = [
         Section::Today,
         Section::Upcoming,
         Section::Board,
         Section::Briefings,
-        Section::Settings,
     ];
 
     fn label(self) -> &'static str {
@@ -50,6 +50,16 @@ impl Section {
             Section::Board => "Board",
             Section::Briefings => "Briefings",
             Section::Settings => "Settings",
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Section::Today => IconName::Sunrise,
+            Section::Upcoming => IconName::CalendarDays,
+            Section::Board => IconName::GitPullRequest,
+            Section::Briefings => IconName::FileText,
+            Section::Settings => IconName::Settings,
         }
     }
 }
@@ -226,60 +236,144 @@ impl MainWindow {
     }
 }
 
+fn nav_item(
+    section: Section,
+    active: bool,
+    p: &UiPalette,
+    cx: &mut Context<MainWindow>,
+) -> SidebarMenuItem {
+    let icon_color = if active { p.accent } else { p.muted };
+    SidebarMenuItem::new(section.label())
+        .icon(
+            Icon::new(section.icon())
+                .size(px(14.))
+                .text_color(icon_color),
+        )
+        .active(active)
+        .px_2p5()
+        .py_1p5()
+        .rounded_md()
+        .on_click(cx.listener(move |this, _, _, cx| this.show_section(section, cx)))
+}
+
 impl Render for MainWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
         let problems = self.deps.problems.read(cx);
         let attention =
             problems.settings.is_some() || problems.hotkey.is_some() || problems.logging.is_some();
         let badge = self.board_badge(cx);
-        let items = Section::ALL.map(|section| {
-            let label: SharedString = if section == Section::Settings && attention {
-                "Settings  •".into()
-            } else {
-                section.label().into()
-            };
-            let item = SidebarMenuItem::new(label)
-                .active(self.section == section)
-                .on_click(cx.listener(move |this, _, _, cx| this.show_section(section, cx)));
+        let items = Section::PRIMARY.map(|section| {
+            let item = nav_item(section, self.section == section, &p, cx);
             match badge {
                 Some(n) if section == Section::Board => item.suffix(move |_, cx| {
+                    let p = palette(cx);
                     div()
                         .debug_selector(|| "board-badge".into())
                         .px_1p5()
-                        .rounded_full()
+                        .py(px(1.))
+                        .rounded_sm()
+                        .bg(p.carry_bg)
+                        .text_color(p.carry_fg)
                         .text_xs()
-                        .bg(cx.theme().primary)
-                        .text_color(cx.theme().primary_foreground)
+                        .font_weight(FontWeight::MEDIUM)
                         .child(n.to_string())
                 }),
                 _ => item,
             }
         });
+        let settings_item = nav_item(Section::Settings, self.section == Section::Settings, &p, cx);
+        let settings_item = if attention {
+            settings_item.suffix(|_, cx| {
+                let p = palette(cx);
+                div()
+                    .debug_selector(|| "settings-attention".into())
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(p.accent)
+                    .flex_shrink_0()
+            })
+        } else {
+            settings_item
+        };
         let content = match self.section {
             Section::Today | Section::Upcoming => self.tasks.clone().into_any_element(),
             Section::Settings => self.settings.clone().into_any_element(),
             Section::Board => self.board.clone().into_any_element(),
             Section::Briefings => self.briefing.clone().into_any_element(),
         };
-        h_flex()
+        v_flex()
             .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
+            .bg(p.chrome)
+            .text_color(p.text)
             .child(
-                Sidebar::new("sidebar")
-                    .w(px(200.))
-                    .collapsible(false)
-                    .header(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(cx.theme().primary)
-                            .child("Daymark"),
-                    )
-                    .child(SidebarMenu::new().children(items)),
+                div()
+                    .debug_selector(|| "main-titlebar".into())
+                    .w_full()
+                    .child(
+                        TitleBar::new().border_b_0().child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Icon::new(IconName::Sunrise)
+                                        .size(px(14.))
+                                        .text_color(p.accent),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.muted)
+                                        .child("Daymark"),
+                                )
+                                .child(
+                                    Icon::new(IconName::ChevronRight)
+                                        .size(px(12.))
+                                        .text_color(p.muted),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .child(self.section.label()),
+                                ),
+                        ),
+                    ),
             )
-            .child(div().flex_1().h_full().child(content))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        Sidebar::new("sidebar")
+                            .w(px(196.))
+                            .collapsible(false)
+                            .border_r_0()
+                            .child(SidebarMenu::new().children(items))
+                            .footer(SidebarItem::render(
+                                SidebarMenu::new().w_full().child(settings_item),
+                                "sidebar-footer",
+                                window,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "main-workspace".into())
+                            .flex_1()
+                            .h_full()
+                            .min_w_0()
+                            .rounded_tl(px(10.))
+                            .border_t_1()
+                            .border_l_1()
+                            .border_color(p.border)
+                            .bg(p.workspace)
+                            .overflow_hidden()
+                            .child(content),
+                    ),
+            )
     }
 }
 
@@ -396,5 +490,66 @@ mod tests {
         assert_eq!(tasks.read_with(cx, |v, _| v.open_titles()), ["Review PR"]);
         assert_eq!(tasks.read_with(cx, |v, _| v.open_badges()), [None]);
         assert_eq!(engine.tasks_on(d).unwrap()[0].carried_over, 0);
+    }
+
+    #[gpui::test]
+    async fn settings_attention_renders_dot_selector_without_text_bullet(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        s.deps.problems.update(cx, |p, cx| {
+            p.hotkey = Some("busy".into());
+            cx.notify();
+        });
+        let deps = s.deps.clone();
+        let (main, cx) = open(cx, move |window, cx| MainWindow::new(deps, window, cx));
+        cx.run_until_parked();
+        draw(cx);
+
+        let dot = cx
+            .debug_bounds("settings-attention")
+            .expect("settings-attention dot should be drawn");
+        assert_eq!(dot.size.width, px(6.));
+        assert_eq!(dot.size.height, px(6.));
+
+        main.update(cx, |m, cx| m.show_section(Section::Settings, cx));
+        cx.run_until_parked();
+        draw(cx);
+        assert_eq!(main.read_with(cx, |m, _| m.section()), Section::Settings);
+        assert!(cx.debug_bounds("main-workspace").is_some());
+        assert!(cx.debug_bounds("settings-attention").is_some());
+
+        s.deps.problems.update(cx, |p, cx| {
+            p.hotkey = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        draw(cx);
+        assert!(cx.debug_bounds("settings-attention").is_none());
+    }
+
+    #[gpui::test]
+    async fn sidebar_switches_sections_with_titlebar_shell(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        let deps = s.deps.clone();
+        let (main, cx) = open(cx, move |window, cx| MainWindow::new(deps, window, cx));
+        cx.run_until_parked();
+        draw(cx);
+
+        assert!(cx.debug_bounds("main-titlebar").is_some());
+        assert!(cx.debug_bounds("main-workspace").is_some());
+
+        for section in [
+            Section::Today,
+            Section::Upcoming,
+            Section::Board,
+            Section::Briefings,
+            Section::Settings,
+        ] {
+            main.update(cx, |m, cx| m.show_section(section, cx));
+            cx.run_until_parked();
+            draw(cx);
+            assert_eq!(main.read_with(cx, |m, _| m.section()), section);
+            assert!(cx.debug_bounds("main-titlebar").is_some());
+            assert!(cx.debug_bounds("main-workspace").is_some());
+        }
     }
 }

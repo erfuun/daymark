@@ -1403,6 +1403,7 @@ dependencies = [
  "dirs 7.0.0",
  "global-hotkey",
  "gpui-component",
+ "gpui-kit-assets",
  "gpui-pre",
  "gpui-pre-platform",
  "jiff",

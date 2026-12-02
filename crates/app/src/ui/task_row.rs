@@ -6,17 +6,20 @@
 
 use daymark_core::{Task, TaskId, TaskStatus};
 use gpui::{
-    div, prelude::*, px, App, ClickEvent, Context, Entity, Hsla, SharedString, WeakEntity, Window,
+    div, prelude::*, px, App, ClickEvent, Context, Entity, FontWeight, SharedString, WeakEntity,
+    Window,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::date_picker::{DatePicker, DatePickerState};
 use gpui_component::input::{Escape, Input, InputState, Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
+use gpui_component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
+use gpui_kit_assets::IconName;
 use jiff::{civil::Date, ToSpan};
 
 use super::tasks_view::TasksView;
+use super::{palette, UiPalette};
 
 /// The `↻N` badge for a task carried over `N` times, if any.
 pub fn carry_badge(task: &Task) -> Option<SharedString> {
@@ -60,14 +63,15 @@ struct DragPreview {
 
 impl Render for DragPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
         div()
             .px_3()
             .py_1()
             .rounded_md()
             .border_1()
-            .border_color(cx.theme().primary)
-            .bg(cx.theme().popover)
-            .text_color(cx.theme().popover_foreground)
+            .border_color(p.accent)
+            .bg(p.elevated)
+            .text_color(p.text)
             .child(self.title.clone())
     }
 }
@@ -137,9 +141,8 @@ impl RenderOnce for TaskRow {
         let id = task.id;
         let key = id.0.simple().to_string();
         let open = task.status == TaskStatus::Open;
-        let theme = cx.theme();
-        let (primary, muted_fg, hover) = (theme.primary, theme.muted_foreground, theme.list_hover);
-        let tint = Hsla { a: 0.16, ..primary };
+        let p = palette(cx);
+        let mono = cx.theme().mono_font_family.clone();
 
         let checkbox = Checkbox::new(SharedString::from(format!("check-{key}")))
             .checked(!open)
@@ -152,6 +155,7 @@ impl RenderOnce for TaskRow {
         let title = match rename {
             Some(input) => div()
                 .flex_1()
+                .min_w_0()
                 // The input passes on an Escape it has no use for: cancel the rename.
                 .on_action({
                     let view = view.clone();
@@ -164,7 +168,11 @@ impl RenderOnce for TaskRow {
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .when(!open, |d| d.line_through().text_color(muted_fg))
+                .text_size(px(13.5))
+                .text_color(p.text)
+                .when(!open, |d| {
+                    d.line_through().text_color(p.muted).opacity(0.75)
+                })
                 .child(task.title.clone())
                 .when(open, |d| {
                     let view = view.clone();
@@ -179,45 +187,71 @@ impl RenderOnce for TaskRow {
 
         let date = show_date.then(|| {
             div()
-                .text_xs()
-                .text_color(muted_fg)
+                .flex_shrink_0()
+                .text_size(px(12.))
+                .text_color(p.muted)
                 .child(day_label(task.day, today))
         });
         let badge = carry_badge(&task).map(|text| {
             div()
+                .flex_shrink_0()
                 .px_1p5()
+                .py_0p5()
                 .rounded_sm()
+                .bg(p.carry_bg)
+                .text_color(p.carry_fg)
+                .font_family(mono)
                 .text_xs()
-                .bg(tint)
-                .text_color(primary)
                 .child(text)
         });
 
-        let expand = Button::new(SharedString::from(format!("expand-{key}")))
-            .label(if details.is_some() { "▾" } else { "▸" })
-            .ghost()
-            .xsmall()
-            .tooltip("Notes and link")
-            .on_click({
-                let view = view.clone();
-                move |_, window, cx| with_view(&view, cx, |v, cx| v.toggle_details(id, window, cx))
-            });
+        let expand_icon = if details.is_some() {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        };
+        let expand = div()
+            .flex_shrink_0()
+            .debug_selector(|| format!("expand-{}", task.title))
+            .child(
+                Button::new(SharedString::from(format!("expand-{key}")))
+                    .icon(Icon::new(expand_icon).size(px(14.)))
+                    .ghost()
+                    .xsmall()
+                    .text_color(p.muted)
+                    .tooltip("Notes and link")
+                    .on_click({
+                        let view = view.clone();
+                        move |_, window, cx| {
+                            with_view(&view, cx, |v, cx| v.toggle_details(id, window, cx))
+                        }
+                    }),
+            );
 
-        let menu = open.then(|| row_menu(&key, &task, &view));
+        let menu = open.then(|| {
+            div()
+                .flex_shrink_0()
+                .debug_selector(|| format!("menu-{}", task.title))
+                .child(row_menu(&key, &task, &view, &p))
+        });
 
         let mut row = h_flex()
             .id(SharedString::from(format!("row-{key}")))
+            .w_full()
+            .min_h(px(34.))
+            .items_center()
             .gap_2()
-            .px_2()
-            .py_1()
+            .px_2p5()
+            .py_1p5()
             .rounded_md()
             .border_t_2()
             .border_color(gpui::transparent_black())
-            .hover(move |s| s.bg(hover))
+            .hover(move |s| s.bg(p.hover))
             // Selectors exist only in test builds; tests find rows by title.
             .debug_selector(|| format!("row-{}", task.title))
             .child(
                 div()
+                    .flex_shrink_0()
                     .debug_selector(|| format!("check-{}", task.title))
                     .child(checkbox),
             )
@@ -235,7 +269,7 @@ impl RenderOnce for TaskRow {
                         title: dragged.title.clone(),
                     })
                 })
-                .drag_over::<DraggedTask>(move |s, _, _, _| s.border_color(primary))
+                .drag_over::<DraggedTask>(move |s, _, _, _| s.border_color(p.accent))
                 .on_drop({
                     let view = view.clone();
                     move |dragged: &DraggedTask, _, cx| {
@@ -248,18 +282,24 @@ impl RenderOnce for TaskRow {
 
         v_flex()
             .child(row)
-            .children(details.map(|d| details_panel(&key, id, &d, &view)))
+            .children(details.map(|d| details_panel(&key, id, &d, &view, &p)))
     }
 }
 
 /// The ⋯ menu: Move to tomorrow, Pick day (opens the date picker in the details), Drop.
-fn row_menu(key: &str, task: &Task, view: &WeakEntity<TasksView>) -> impl IntoElement {
+fn row_menu(
+    key: &str,
+    task: &Task,
+    view: &WeakEntity<TasksView>,
+    p: &UiPalette,
+) -> impl IntoElement {
     let id = task.id;
     let view = view.clone();
     Button::new(SharedString::from(format!("menu-{key}")))
-        .label("⋯")
+        .icon(Icon::new(IconName::Ellipsis).size(px(14.)))
         .ghost()
         .xsmall()
+        .text_color(p.muted)
         .tooltip("More")
         .dropdown_menu(move |menu, _, _| {
             let tomorrow = view.clone();
@@ -289,25 +329,45 @@ fn details_panel(
     id: TaskId,
     details: &Details,
     view: &WeakEntity<TasksView>,
+    p: &UiPalette,
 ) -> impl IntoElement {
     v_flex()
-        .pl(px(36.))
-        .pr_2()
-        .pb_2()
-        .gap_2()
+        .ml(px(28.))
+        .mt_1()
+        .mb_2()
+        .p_3()
+        .gap_2p5()
+        .rounded_md()
+        .border_1()
+        .border_color(p.border)
+        .bg(p.elevated)
         .child(
             h_flex()
+                .items_center()
                 .gap_2()
-                .child(div().text_sm().child("Move to"))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.muted)
+                        .child("Move to"),
+                )
                 .child(div().w(px(200.)).child(DatePicker::new(&details.day))),
         )
         .child(Textarea::new(&details.notes).small())
         .child(
             h_flex()
+                .items_center()
                 .gap_2()
-                .child(div().flex_1().child(Input::new(&details.link).small()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&details.link).small()),
+                )
                 .child(
                     Button::new(SharedString::from(format!("open-{key}")))
+                        .icon(Icon::new(IconName::ExternalLink).size(px(13.)))
                         .label("Open link")
                         .outline()
                         .small()

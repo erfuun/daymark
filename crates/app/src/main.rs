@@ -27,7 +27,7 @@ use gpui::{
     div, prelude::*, px, size, App, AsyncApp, Bounds, Entity, Global, QuitMode, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
 };
-use gpui_component::{button::Button, v_flex, Root};
+use gpui_component::{button::Button, v_flex, Root, TitleBar};
 
 use crate::engine::Engine;
 use crate::paths::AppPaths;
@@ -155,6 +155,7 @@ fn main() {
     };
 
     gpui_platform::application()
+        .with_assets(gpui_kit_assets::AllAssets)
         // The Windows default quits when the last window closes; the app lives in the tray.
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
@@ -456,6 +457,18 @@ fn show_capture(cx: &mut App) {
 // Main window and close-to-tray. GPUI cannot hide a window on Windows, so hide and show go
 // through Win32 `ShowWindow` on the window's HWND (`window.rs`, FINDINGS §4).
 
+fn main_window_options(cx: &App) -> WindowOptions {
+    let bounds = Bounds::centered(None, size(px(960.), px(680.)), cx);
+    let mut options = TitleBar::window_options();
+    options.titlebar = options.titlebar.map(|mut tb| {
+        tb.title = Some(APP_TITLE.into());
+        tb
+    });
+    options.window_bounds = Some(WindowBounds::Windowed(bounds));
+    options.window_min_size = Some(size(px(760.), px(520.)));
+    options
+}
+
 /// Shows the main window, opening it if it does not exist: tray Open, a second launch and a
 /// normal startup. A briefing waiting in the inbox is the first thing it shows.
 fn show_main(cx: &mut App) {
@@ -466,15 +479,7 @@ fn show_main(cx: &mut App) {
             return;
         }
     }
-    let bounds = Bounds::centered(None, size(px(960.), px(680.)), cx);
-    let options = WindowOptions {
-        titlebar: Some(TitlebarOptions {
-            title: Some(APP_TITLE.into()),
-            ..Default::default()
-        }),
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        ..Default::default()
-    };
+    let options = main_window_options(cx);
     let deps = ui_deps(cx);
     let mut main_view = None;
     // Closing hides to the tray (`MainWindow::new` sets that up); tray "Quit" exits.
@@ -684,8 +689,9 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use daymark_store::StoreError;
+    use gpui::{px, size, TestAppContext};
 
-    use super::{db_backups, db_open_message};
+    use super::{db_backups, db_open_message, main_window_options, APP_TITLE};
 
     const DB: &str = r"C:\Users\me\AppData\Roaming\Daymark\daymark.redb";
 
@@ -749,5 +755,15 @@ mod tests {
                 dir.path().join("daymark.redb.bak-v2")
             ]
         );
+    }
+
+    #[gpui::test]
+    fn main_window_options_preserves_app_title_and_bounds(cx: &mut TestAppContext) {
+        let options = cx.update(|cx| main_window_options(cx));
+        let titlebar = options.titlebar.expect("titlebar options");
+        assert_eq!(titlebar.title.as_deref(), Some(APP_TITLE));
+        assert!(titlebar.appears_transparent);
+        assert!(options.window_bounds.is_some());
+        assert_eq!(options.window_min_size, Some(size(px(760.), px(520.))));
     }
 }

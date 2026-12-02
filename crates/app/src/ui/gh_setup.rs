@@ -5,11 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use daymark_github::{GhError, GitHubSource};
-use gpui::{div, prelude::*, px, App, Context, SharedString, Subscription, Window};
+use gpui::{div, prelude::*, px, App, Context, FontWeight, SharedString, Subscription, Window};
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::{h_flex, v_flex, ActiveTheme as _, Disableable as _};
+use gpui_component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _};
+use gpui_kit_assets::IconName;
 
-use super::{GhConnector, UiDeps};
+use super::{palette, GhConnector, UiDeps, UiPalette};
 use crate::runtime::Rt;
 
 /// Longest wait for `gh auth token` before giving up on this attempt.
@@ -141,48 +142,129 @@ impl GhSetup {
     }
 }
 
+fn code_chip(cmd: &str, mono: &SharedString, p: &UiPalette) -> gpui::Div {
+    div()
+        .px_1p5()
+        .py(px(1.))
+        .rounded_sm()
+        .border_1()
+        .border_color(p.border)
+        .bg(p.control)
+        .font_family(mono.clone())
+        .text_size(px(12.))
+        .text_color(p.text)
+        .child(cmd.to_string())
+}
+
+fn render_step_line(line: String, mono: &SharedString, p: &UiPalette) -> gpui::AnyElement {
+    const COMMANDS: [&str; 3] = [
+        "winget install GitHub.cli",
+        "gh auth login",
+        "gh auth status",
+    ];
+    for cmd in COMMANDS {
+        if let Some(pos) = line.find(cmd) {
+            let before = line[..pos].trim_end_matches('`').trim_end().to_string();
+            let after = line[pos + cmd.len()..]
+                .trim_start_matches('`')
+                .trim_start()
+                .to_string();
+            return h_flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .text_size(px(13.))
+                .text_color(p.muted)
+                .when(!before.is_empty(), |r| r.child(before))
+                .child(code_chip(cmd, mono, p))
+                .when(!after.is_empty(), |r| r.child(after))
+                .into_any_element();
+        }
+    }
+    div()
+        .text_size(px(13.))
+        .text_color(p.muted)
+        .child(line)
+        .into_any_element()
+}
+
 impl Render for GhSetup {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
+        let p = palette(cx);
+        let mono = cx.theme().mono_font_family.clone();
         let (title, lines) = self
             .lines(cx)
             .unwrap_or(("GitHub is not connected", Vec::new()));
         let connecting = self.connecting;
-        v_flex()
-            .id("gh-setup")
-            .debug_selector(|| "gh-setup".into())
-            .max_w(px(640.))
-            .p_6()
-            .gap_3()
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(title),
-            )
-            .children(
-                lines
-                    .into_iter()
-                    .map(|line| div().child(SharedString::from(line))),
-            )
-            .child(
-                h_flex()
-                    .gap_3()
-                    .pt_2()
-                    .child(
-                        div().debug_selector(|| "gh-try-again".into()).child(
-                            Button::new("gh-try-again")
-                                .primary()
-                                .label("Try again")
-                                .loading(connecting)
-                                .disabled(connecting)
-                                .on_click(cx.listener(|this, _, _, cx| this.try_again(cx))),
+        div().p_6().child(
+            v_flex()
+                .id("gh-setup")
+                .debug_selector(|| "gh-setup".into())
+                .max_w(px(560.))
+                .p_6()
+                .gap_4()
+                .rounded_lg()
+                .border_1()
+                .border_color(p.border)
+                .bg(p.elevated)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2p5()
+                        .child(
+                            h_flex()
+                                .size(px(30.))
+                                .items_center()
+                                .justify_center()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(p.border)
+                                .bg(p.control)
+                                .child(
+                                    Icon::new(IconName::Github).size(px(16.)).text_color(p.text),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(18.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child(title),
                         ),
-                    )
-                    .when(connecting, |row| {
-                        row.child(div().text_sm().text_color(muted).child("Checking gh..."))
-                    }),
-            )
+                )
+                .child(
+                    v_flex().gap_2().children(
+                        lines
+                            .into_iter()
+                            .map(|line| render_step_line(line, &mono, &p)),
+                    ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_3()
+                        .pt_1()
+                        .child(
+                            div().debug_selector(|| "gh-try-again".into()).child(
+                                Button::new("gh-try-again")
+                                    .primary()
+                                    .small()
+                                    .label("Try again")
+                                    .loading(connecting)
+                                    .disabled(connecting)
+                                    .on_click(cx.listener(|this, _, _, cx| this.try_again(cx))),
+                            ),
+                        )
+                        .when(connecting, |row| {
+                            row.child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(p.muted)
+                                    .child("Checking gh..."),
+                            )
+                        }),
+                ),
+        )
     }
 }
 
